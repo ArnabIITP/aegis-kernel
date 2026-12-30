@@ -61,6 +61,10 @@ pub fn arm_m2c_smap_probe(user_addr: u64) {
     SMAP_PROBE_ARMED.store(true, Ordering::SeqCst);
 }
 
+pub fn disarm_m2c_smap_probe() {
+    SMAP_PROBE_ARMED.store(false, Ordering::SeqCst);
+}
+
 static mut REGISTERED_STACKS: Option<PrivilegeStacks> = None;
 
 #[repr(C)]
