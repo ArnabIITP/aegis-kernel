@@ -32,6 +32,11 @@ pub enum MemoryError {
     DoubleFree,
     RangeTableFull,
     ReservedFrame,
+    FrameNotAllocated,
+    FrameAlreadyUserMapped,
+    FrameNotUserMapped,
+    FrameStillUserMapped,
+    FrameNotUserEligible,
 }
 
 /// Half-open physical address interval `[start, end)`.
@@ -185,6 +190,10 @@ impl ReservationPlanner {
 pub struct PhysFrameAllocator {
     used_bitmap: [u64; MAX_MANAGED_FRAMES / 64],
     reserved_bitmap: [u64; MAX_MANAGED_FRAMES / 64],
+    /// Global ownership bitset: a physical frame may back at most one user leaf mapping.
+    user_mapped_bitmap: [u64; MAX_MANAGED_FRAMES / 64],
+    /// Only explicitly user-data allocations may be installed as USER=1 leaf mappings.
+    user_eligible_bitmap: [u64; MAX_MANAGED_FRAMES / 64],
     total_free_capacity: usize,
     free_count: usize,
 }
@@ -200,6 +209,8 @@ impl PhysFrameAllocator {
         Self {
             used_bitmap: [!0u64; MAX_MANAGED_FRAMES / 64],
             reserved_bitmap: [!0u64; MAX_MANAGED_FRAMES / 64],
+            user_mapped_bitmap: [0u64; MAX_MANAGED_FRAMES / 64],
+            user_eligible_bitmap: [0u64; MAX_MANAGED_FRAMES / 64],
             total_free_capacity: 0,
             free_count: 0,
         }
@@ -209,6 +220,8 @@ impl PhysFrameAllocator {
     pub fn init_from_planner(&mut self, planner: &ReservationPlanner) {
         self.used_bitmap = [!0u64; MAX_MANAGED_FRAMES / 64];
         self.reserved_bitmap = [!0u64; MAX_MANAGED_FRAMES / 64];
+        self.user_mapped_bitmap = [0u64; MAX_MANAGED_FRAMES / 64];
+        self.user_eligible_bitmap = [0u64; MAX_MANAGED_FRAMES / 64];
         self.total_free_capacity = 0;
         self.free_count = 0;
 
@@ -273,6 +286,81 @@ impl PhysFrameAllocator {
         Err(MemoryError::OutOfMemory)
     }
 
+    /// Allocate a frame explicitly designated for user data mappings.
+    /// Generic allocator clients (page tables, kernel stacks, kernel objects) use allocate().
+    pub fn allocate_user_frame(&mut self) -> Result<PhysFrame, MemoryError> {
+        let frame = self.allocate()?;
+        let idx = frame.index;
+        self.user_eligible_bitmap[idx / 64] |= 1u64 << (idx % 64);
+        Ok(frame)
+    }
+
+    /// True only for a currently allocated, non-reserved physical frame.
+    pub fn is_allocated(&self, addr: u64) -> bool {
+        if !addr.is_multiple_of(PAGE_SIZE) || addr >= MAX_MANAGED_PHYS {
+            return false;
+        }
+        let idx = (addr / PAGE_SIZE) as usize;
+        let mask = 1u64 << (idx % 64);
+        (self.reserved_bitmap[idx / 64] & mask) == 0
+            && (self.used_bitmap[idx / 64] & mask) != 0
+    }
+
+    /// True only for a frame obtained through allocate_user_frame().
+    pub fn is_user_eligible(&self, addr: u64) -> bool {
+        if !addr.is_multiple_of(PAGE_SIZE) || addr >= MAX_MANAGED_PHYS || !self.is_allocated(addr) {
+            return false;
+        }
+        let idx = (addr / PAGE_SIZE) as usize;
+        (self.user_eligible_bitmap[idx / 64] & (1u64 << (idx % 64))) != 0
+    }
+
+    /// True when this allocated frame is already owned by a user virtual mapping.
+    pub fn is_user_mapped(&self, addr: u64) -> bool {
+        if !addr.is_multiple_of(PAGE_SIZE) || addr >= MAX_MANAGED_PHYS {
+            return false;
+        }
+        let idx = (addr / PAGE_SIZE) as usize;
+        (self.user_mapped_bitmap[idx / 64] & (1u64 << (idx % 64))) != 0
+    }
+
+    /// Claim exclusive user-page ownership. This rejects free, reserved, and already-mapped frames.
+    pub fn claim_user_mapping(&mut self, addr: u64) -> Result<(), MemoryError> {
+        if self.is_reserved(addr) {
+            return Err(MemoryError::ReservedFrame);
+        }
+        if !self.is_allocated(addr) {
+            return Err(MemoryError::FrameNotAllocated);
+        }
+        if !self.is_user_eligible(addr) {
+            return Err(MemoryError::FrameNotUserEligible);
+        }
+        if self.is_user_mapped(addr) {
+            return Err(MemoryError::FrameAlreadyUserMapped);
+        }
+        let idx = (addr / PAGE_SIZE) as usize;
+        self.user_mapped_bitmap[idx / 64] |= 1u64 << (idx % 64);
+        Ok(())
+    }
+
+    /// Release user ownership only after the PTE is cleared and its translation invalidated.
+    pub fn release_user_mapping(&mut self, addr: u64) -> Result<(), MemoryError> {
+        if !addr.is_multiple_of(PAGE_SIZE) || addr >= MAX_MANAGED_PHYS {
+            return Err(if addr >= MAX_MANAGED_PHYS {
+                MemoryError::OutOfRange
+            } else {
+                MemoryError::UnalignedAddress
+            });
+        }
+        let idx = (addr / PAGE_SIZE) as usize;
+        let mask = 1u64 << (idx % 64);
+        if (self.user_mapped_bitmap[idx / 64] & mask) == 0 {
+            return Err(MemoryError::FrameNotUserMapped);
+        }
+        self.user_mapped_bitmap[idx / 64] &= !mask;
+        Ok(())
+    }
+
     pub fn deallocate(&mut self, addr: u64) -> Result<(), MemoryError> {
         if !addr.is_multiple_of(PAGE_SIZE) {
             return Err(MemoryError::UnalignedAddress);
@@ -290,6 +378,10 @@ impl PhysFrameAllocator {
         if (self.used_bitmap[word] & mask) == 0 {
             return Err(MemoryError::DoubleFree);
         }
+        if (self.user_mapped_bitmap[word] & mask) != 0 {
+            return Err(MemoryError::FrameStillUserMapped);
+        }
+        self.user_eligible_bitmap[word] &= !mask;
         self.used_bitmap[word] &= !mask;
         self.free_count += 1;
         Ok(())
@@ -446,6 +538,46 @@ mod tests {
     }
 
     #[test]
+    fn user_frame_ownership_is_exclusive_and_blocks_free_until_release() {
+        let mut p = ReservationPlanner::new();
+        p.add_available(0x0020_0000, 0x0021_0000).unwrap();
+        let mut alloc = PhysFrameAllocator::new_all_reserved();
+        alloc.init_from_planner(&p);
+
+        let frame = alloc.allocate_user_frame().unwrap();
+        assert!(alloc.is_allocated(frame.addr));
+        assert!(!alloc.is_user_mapped(frame.addr));
+        alloc.claim_user_mapping(frame.addr).unwrap();
+        assert!(alloc.is_user_mapped(frame.addr));
+        assert_eq!(alloc.claim_user_mapping(frame.addr), Err(MemoryError::FrameAlreadyUserMapped));
+        assert_eq!(alloc.deallocate(frame.addr), Err(MemoryError::FrameStillUserMapped));
+        alloc.release_user_mapping(frame.addr).unwrap();
+        assert!(!alloc.is_user_mapped(frame.addr));
+        alloc.deallocate(frame.addr).unwrap();
+        assert_eq!(alloc.release_user_mapping(frame.addr), Err(MemoryError::FrameNotUserMapped));
+
+        assert_eq!(alloc.claim_user_mapping(0x0010_0000), Err(MemoryError::ReservedFrame));
+        // A formerly allocated frame returned to the allocator is free, not reserved.
+        assert_eq!(alloc.claim_user_mapping(frame.addr), Err(MemoryError::FrameNotAllocated));
+
+        // Generic kernel allocations must never be eligible for USER=1 leaf mappings.
+        let kernel_frame = alloc.allocate().unwrap();
+        assert!(!alloc.is_user_eligible(kernel_frame.addr));
+        assert_eq!(
+            alloc.claim_user_mapping(kernel_frame.addr),
+            Err(MemoryError::FrameNotUserEligible)
+        );
+        alloc.deallocate(kernel_frame.addr).unwrap();
+
+        // User eligibility is removed on free and can be re-established only through the
+        // dedicated user-data allocation API.
+        let next_user = alloc.allocate_user_frame().unwrap();
+        assert!(alloc.is_user_eligible(next_user.addr));
+        alloc.deallocate(next_user.addr).unwrap();
+        assert!(!alloc.is_user_eligible(next_user.addr));
+    }
+
+    #[test]
     fn volatile_scrub_zeroes_and_deterministic_reuse() {
         let mut buf = [0xA5A5_A5A5_A5A5_A5A5u64; 512];
         assert!(scrub_words_volatile(&mut buf));
@@ -456,7 +588,7 @@ mod tests {
         let mut alloc = PhysFrameAllocator::new_all_reserved();
         alloc.init_from_planner(&p);
 
-        let f_a = alloc.allocate().unwrap();
+        let f_a = alloc.allocate_user_frame().unwrap();
         alloc.deallocate(f_a.addr).unwrap();
         let f_b = alloc.allocate().unwrap();
         assert_eq!(f_a.addr, f_b.addr);

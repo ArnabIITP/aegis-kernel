@@ -6,22 +6,25 @@ pub mod idt;
 pub mod mm;
 pub mod qemu;
 pub mod serial;
+pub mod usercopy;
 
 use aegis_abi::layout::{
-    KERNEL_PHYS_BASE, KERNEL_VIRT_OFFSET, PAGE_SIZE, PHYS_MAP_BASE, StackAllocation,
+    KERNEL_PHYS_BASE, KERNEL_VIRT_OFFSET, PAGE_SIZE, PHYS_MAP_BASE, USER_MIN_ADDR, StackAllocation,
 };
 use aegis_core::arch_desc::SEL_TSS;
 use aegis_core::capability::{CapError, CapHandle, ObjectKind, Rights};
 use aegis_core::ipc::{IpcError, IpcRouter};
 use aegis_core::memory::{
-    MemoryError, PhysFrameAllocator, PhysRange, ReservationPlanner,
+    MemoryError, PhysFrame, PhysFrameAllocator, PhysRange, ReservationPlanner,
 };
 use aegis_core::multiboot2::{
     parse_multiboot2, validate_header, BootModule, MMAP_TYPE_AVAILABLE, MULTIBOOT2_MAGIC,
 };
 use aegis_core::paging::{
     allocate_kernel_stack_slot, audit_kernel_stack, audit_master_pml4, build_master_kernel_pml4,
-    lookup_effective, AliasAuditScratch, KernelSectionLayout, PTE_ADDR_MASK,
+    lookup_effective, pml4_index, pdpt_index, pd_index, AliasAuditScratch, KernelSectionLayout,
+    PTE_ADDR_MASK, PTE_HUGE, PTE_PRESENT, PTE_USER, PTE_WRITABLE, PTE_NX,
+    PhysTableAccess,
 };
 use aegis_core::scheduler::{Domain, Scheduler, TaskState};
 use core::panic::PanicInfo;
@@ -57,10 +60,73 @@ static mut PROBE_MODULE: Option<BootModule> = None;
 static mut PRE_FAILURES: u32 = 0;
 static mut REGRESSION_SCHED: Scheduler = Scheduler::new();
 static mut REGRESSION_IPC: IpcRouter = IpcRouter::new();
+static mut M2C_SKIPPED_FRAME_ADDRS: [u64; 512] = [0; 512];
+static mut M2C_COPY_BUFFER: [u8; 4096] = [0; 4096];
+static M2C_COPY_PATTERN: [u8; 4096] = [0xA5; 4096];
+static M2C_LONG_COPY_PATTERN: [u8; 4097] = [0x5A; 4097];
 
 #[inline]
 fn sym_addr(sym: &u8) -> u64 {
     (sym as *const u8) as u64
+}
+
+
+/// Select a test-owned physical frame whose HHDM alias is still a 2 MiB PDE.
+/// Any lower free frames are temporarily held so the deterministic allocator can advance,
+/// then returned after the target is claimed. This makes the live test prove an actual huge
+/// page split even when the linked kernel consumes part of the first 2 MiB physical region.
+fn allocate_frame_with_2m_hhdm_alias(
+    alloc: &mut PhysFrameAllocator,
+    master_pml4: u64,
+) -> Result<PhysFrame, MemoryError> {
+    let mut skipped = 0usize;
+    let mut access = mm::HhdmTableAccess;
+    loop {
+        let frame = match alloc.allocate_user_frame() {
+            Ok(frame) => frame,
+            Err(error) => {
+                unsafe {
+                    for i in 0..skipped {
+                        let _ = alloc.deallocate(M2C_SKIPPED_FRAME_ADDRS[i]);
+                    }
+                }
+                return Err(error);
+            }
+        };
+        let hhdm = PHYS_MAP_BASE + frame.addr;
+        let e4 = access.table_entries(master_pml4)[pml4_index(hhdm)];
+        let e3 = access.table_entries(e4 & PTE_ADDR_MASK)[pdpt_index(hhdm)];
+        let e2 = if (e3 & PTE_HUGE) == 0 {
+            access.table_entries(e3 & PTE_ADDR_MASK)[pd_index(hhdm)]
+        } else {
+            e3
+        };
+        if frame.addr >= 0x0020_0000 && (e2 & (PTE_PRESENT | PTE_HUGE)) == (PTE_PRESENT | PTE_HUGE) {
+            unsafe {
+                for i in 0..skipped {
+                    alloc.deallocate(M2C_SKIPPED_FRAME_ADDRS[i])?;
+                }
+            }
+            if !mm::scrub_phys_frame(frame.addr) {
+                alloc.deallocate(frame.addr)?;
+                return Err(MemoryError::OutOfRange);
+            }
+            return Ok(frame);
+        }
+        if skipped >= 512 {
+            alloc.deallocate(frame.addr)?;
+            unsafe {
+                for i in 0..skipped {
+                    let _ = alloc.deallocate(M2C_SKIPPED_FRAME_ADDRS[i]);
+                }
+            }
+            return Err(MemoryError::OutOfMemory);
+        }
+        unsafe {
+            M2C_SKIPPED_FRAME_ADDRS[skipped] = frame.addr;
+        }
+        skipped += 1;
+    }
 }
 
 #[panic_handler]
@@ -516,7 +582,7 @@ extern "C" fn m2_post_transition_main() -> ! {
     }
 
     // === M2-A Volatile Frame Scrub & Deterministic Reuse ===
-    match mm::alloc_zeroed_frame(alloc) {
+    match mm::alloc_zeroed_user_frame(alloc) {
         Ok(f_a) => {
             let v_a = (PHYS_MAP_BASE + f_a.addr) as *mut u64;
             let mut initially_zero = true;
@@ -623,20 +689,473 @@ extern "C" fn m2_post_transition_main() -> ! {
         m2b_failures += 1;
     }
 
+    let m2c_failures = run_m2c_gates(
+        alloc,
+        live_cr3,
+        &sections,
+        &runtime_stack,
+        &priv_stacks,
+        &mut table_access,
+        m1_ipc_ok && m1_sched_ok,
+        m2a_failures == 0,
+        m2b_failures == 0,
+    );
+
     kprintln!("==================================================================");
-    if m2a_failures == 0 && m2b_failures == 0 {
+    if m2a_failures == 0 && m2b_failures == 0 && m2c_failures == 0 {
         kprintln!("=== AEGIS_KERNEL_M2A_PASS ===");
         kprintln!("=== AEGIS_KERNEL_M2B_PASS ===");
+        kprintln!("=== AEGIS_KERNEL_M2C_PASS ===");
         kprintln!("=== AEGIS_KERNEL_QEMU_BOOT_PASS ===");
         kprintln!("==================================================================");
         qemu::exit_success()
     } else {
         kprintln!(
-            "=== AEGIS_KERNEL_M2B_FAIL (m2a_failures={}, m2b_failures={}) ===",
+            "=== AEGIS_KERNEL_M2C_FAIL (m2a_failures={}, m2b_failures={}, m2c_failures={}) ===",
             m2a_failures,
-            m2b_failures
+            m2b_failures,
+            m2c_failures
         );
         kprintln!("==================================================================");
         qemu::exit_failure()
     }
+}
+
+
+/// Live M2-C acceptance gates. This deliberately remains a Ring 0 harness:
+/// no ELF loading, CPL3 entry, syscall MSRs, or syscall dispatch are performed.
+fn run_m2c_gates(
+    alloc: &mut PhysFrameAllocator,
+    master_pml4: u64,
+    sections: &KernelSectionLayout,
+    runtime_stack: &StackAllocation,
+    priv_stacks: &gdt::PrivilegeStacks,
+    table_access: &mut mm::HhdmTableAccess,
+    m1_regression_ok: bool,
+    m2a_previous_ok: bool,
+    m2b_previous_ok: bool,
+) -> u32 {
+    let mut failures = 0u32;
+
+    let mut space1 = match mm::UserAddressSpace::create(alloc, master_pml4) {
+        Ok(space) => space,
+        Err(error) => {
+            kprintln!("[FAIL] M2C-01: create_user_pml4 failed: {:?}", error);
+            qemu::exit_failure();
+        }
+    };
+    let user_root = space1.root_phys();
+    let low_half_zero = (0..256).all(|index| table_access.table_entries(user_root)[index] == 0);
+    let upper_half_exact = (256..512).all(|index| {
+        table_access.table_entries(user_root)[index]
+            == table_access.table_entries(master_pml4)[index]
+    });
+    unsafe { space1.activate(); }
+    let active_cr3_ok = (mm::read_cr3() & PTE_ADDR_MASK) == user_root;
+    if low_half_zero && upper_half_exact && active_cr3_ok {
+        kprintln!(
+            "[PASS] M2C-01: user PML4 created, low half zero, PML4[256..511] cloned exactly, user CR3 active"
+        );
+    } else {
+        kprintln!(
+            "[FAIL] M2C-01: low_zero={} upper_clone={} active_cr3={}",
+            low_half_zero,
+            upper_half_exact,
+            active_cr3_ok
+        );
+        failures += 1;
+    }
+
+    // Force the RX test frame to come from a physical range currently represented by a 2 MiB
+    // HHDM PDE, not from the kernel-overlapping first 2 MiB region's 4 KiB mappings.
+    let code_frame = match allocate_frame_with_2m_hhdm_alias(alloc, master_pml4) {
+        Ok(frame) => frame,
+        Err(error) => {
+            kprintln!("[FAIL] M2C-02: no allocatable 2 MiB HHDM leaf frame: {:?}", error);
+            qemu::exit_failure();
+        }
+    };
+    let ro_frame = match mm::alloc_zeroed_user_frame(alloc) {
+        Ok(frame) => frame,
+        Err(error) => {
+            kprintln!("[FAIL] M2-C rodata-frame allocation failed: {:?}", error);
+            qemu::exit_failure();
+        }
+    };
+    let rw_frame = match mm::alloc_zeroed_user_frame(alloc) {
+        Ok(frame) => frame,
+        Err(error) => {
+            kprintln!("[FAIL] M2-C data-frame allocation failed: {:?}", error);
+            qemu::exit_failure();
+        }
+    };
+
+    let code_va = USER_MIN_ADDR;
+    let ro_va = USER_MIN_ADDR + 2 * PAGE_SIZE;
+    let rw_va = USER_MIN_ADDR + 3 * PAGE_SIZE;
+    let map_code = space1.map_page(alloc, code_va, code_frame.addr, PTE_USER);
+    let map_ro = space1.map_page(alloc, ro_va, ro_frame.addr, PTE_USER | PTE_NX);
+    let map_rw = space1.map_page(
+        alloc,
+        rw_va,
+        rw_frame.addr,
+        PTE_USER | PTE_WRITABLE | PTE_NX,
+    );
+    if map_code.is_err() || map_ro.is_err() || map_rw.is_err() {
+        kprintln!(
+            "[FAIL] M2C-02: map code={:?} rodata={:?} data={:?}",
+            map_code,
+            map_ro,
+            map_rw
+        );
+        qemu::exit_failure();
+    }
+
+    let hhdm_code_va = PHYS_MAP_BASE + code_frame.addr;
+    let h4 = table_access.table_entries(master_pml4)[pml4_index(hhdm_code_va)];
+    let h3 = table_access.table_entries(h4 & PTE_ADDR_MASK)[pdpt_index(hhdm_code_va)];
+    let h2 = if (h3 & PTE_HUGE) != 0 {
+        h3
+    } else {
+        table_access.table_entries(h3 & PTE_ADDR_MASK)[pd_index(hhdm_code_va)]
+    };
+    let huge_leaf_was_split = (h2 & PTE_PRESENT) != 0 && (h2 & PTE_HUGE) == 0;
+    let user_code = lookup_effective(table_access, user_root, code_va);
+    let hhdm_code = lookup_effective(table_access, master_pml4, hhdm_code_va);
+    let hhdm_neighbor = lookup_effective(
+        table_access,
+        master_pml4,
+        hhdm_code_va + PAGE_SIZE,
+    );
+    let code_permissions_ok = matches!(user_code, Some((p, false, true, true)) if p == code_frame.addr)
+        && matches!(hhdm_code, Some((p, false, false, false)) if p == code_frame.addr)
+        && matches!(hhdm_neighbor, Some((p, true, false, false)) if p == code_frame.addr + PAGE_SIZE);
+    let user_audit_ok = {
+        let audit_scratch = unsafe { &mut *core::ptr::addr_of_mut!(AUDIT_SCRATCH) };
+        space1.audit(sections, audit_scratch).is_ok()
+    };
+    if huge_leaf_was_split && code_permissions_ok && user_audit_ok {
+        kprintln!(
+            "[PASS] M2C-02: USER RX / RO+NX / RW+NX mappings; 2 MiB HHDM PDE split to 4 KiB PT, target alias RO+NX, neighbors RW+NX; global audit 0 W+X"
+        );
+    } else {
+        kprintln!(
+            "[FAIL] M2C-02: huge_split={} permissions={} user_audit={}",
+            huge_leaf_was_split,
+            code_permissions_ok,
+            user_audit_ok
+        );
+        failures += 1;
+    }
+
+    // A supervisor read of a present USER page without STAC must fault under active SMAP.
+    let smap_probe_result = usercopy::smap_direct_read_probe(rw_va);
+    let smap_probe_ok = smap_probe_result == 1
+        && idt::SMAP_PROBE_OK.load(Ordering::SeqCst)
+        && (cpu::read_rflags() & cpu::RFLAGS_AC) == 0;
+    if smap_probe_ok {
+        kprintln!(
+            "[PASS] M2C-03: Ring 0 read of USER=1 page without STAC raised protection #PF (P=1,U/S=0,W/R=0), recovered with AC=0"
+        );
+    } else {
+        kprintln!(
+            "[FAIL] M2C-03: probe_result={} flag={} AC_clear={}",
+            smap_probe_result,
+            idt::SMAP_PROBE_OK.load(Ordering::SeqCst),
+            (cpu::read_rflags() & cpu::RFLAGS_AC) == 0
+        );
+        failures += 1;
+    }
+
+    // Layer 1: validated copy wrappers reject invalid ranges and permissions before touching RAM.
+    let copy_buffer_ptr = core::ptr::addr_of_mut!(M2C_COPY_BUFFER) as *mut u8;
+    let copy_buffer_8 = unsafe { core::slice::from_raw_parts_mut(copy_buffer_ptr, 8) };
+    let valid_write = usercopy::copy_to_user(&space1, rw_va, b"AEGISM2C");
+    let valid_read = usercopy::copy_from_user(&space1, copy_buffer_8, rw_va);
+    let valid_content = unsafe {
+        core::slice::from_raw_parts(copy_buffer_ptr as *const u8, 8) == b"AEGISM2C"
+    };
+    let kernel_pointer = usercopy::copy_from_user(
+        &space1,
+        copy_buffer_8,
+        PHYS_MAP_BASE,
+    ) == Err(aegis_abi::errno::Errno::EFAULT);
+    let unmapped_pointer = usercopy::copy_from_user(
+        &space1,
+        copy_buffer_8,
+        USER_MIN_ADDR + PAGE_SIZE,
+    ) == Err(aegis_abi::errno::Errno::EFAULT);
+    let read_only_destination = usercopy::copy_to_user(&space1, ro_va, b"x")
+        == Err(aegis_abi::errno::Errno::EFAULT);
+    let cross_page = usercopy::copy_from_user(
+        &space1,
+        copy_buffer_8,
+        rw_va + PAGE_SIZE - 4,
+    ) == Err(aegis_abi::errno::Errno::EFAULT);
+    let overflow = usercopy::copy_from_user(
+        &space1,
+        copy_buffer_8,
+        u64::MAX - 3,
+    ) == Err(aegis_abi::errno::Errno::EFAULT);
+    let long_source = unsafe {
+        core::slice::from_raw_parts(
+            core::ptr::addr_of!(M2C_LONG_COPY_PATTERN) as *const u8,
+            M2C_LONG_COPY_PATTERN.len(),
+        )
+    };
+    let too_long = usercopy::copy_to_user(&space1, rw_va, long_source)
+        == Err(aegis_abi::errno::Errno::EINVAL);
+    let zero_length = usercopy::copy_from_user(&space1, &mut [], u64::MAX).is_ok();
+
+    if valid_write.is_ok()
+        && valid_read.is_ok()
+        && valid_content
+        && kernel_pointer
+        && unmapped_pointer
+        && read_only_destination
+        && cross_page
+        && overflow
+        && too_long
+        && zero_length
+    {
+        kprintln!(
+            "[PASS] M2C-04: validated copy matrix passed (valid RW, kernel, unmapped, RO destination, cross-page, overflow, >4096, zero-length)"
+        );
+    } else {
+        kprintln!(
+            "[FAIL] M2C-04: write={:?} read={:?} content={} kernel={} unmapped={} ro={} cross={} overflow={} too_long={} zero={}",
+            valid_write,
+            valid_read,
+            valid_content,
+            kernel_pointer,
+            unmapped_pointer,
+            read_only_destination,
+            cross_page,
+            overflow,
+            too_long,
+            zero_length
+        );
+        failures += 1;
+    }
+
+    // Layer 2: bypass validation and force actual hardware #PFs from inside REP MOVSB.
+    let copy_hits_before = idt::USER_COPY_FIXUP_HITS.load(Ordering::SeqCst);
+    let raw_unmapped = unsafe {
+        usercopy::raw_copy_for_fault_test(
+            copy_buffer_ptr,
+            (USER_MIN_ADDR + PAGE_SIZE) as *const u8,
+            8,
+        )
+    };
+    let raw_read_only = unsafe {
+        usercopy::raw_copy_for_fault_test(
+            ro_va as *mut u8,
+            M2C_COPY_PATTERN.as_ptr(),
+            8,
+        )
+    };
+    let copy_hits_after = idt::USER_COPY_FIXUP_HITS.load(Ordering::SeqCst);
+    let raw_fixups_ok = raw_unmapped == aegis_abi::errno::Errno::EFAULT.negative()
+        && raw_read_only == aegis_abi::errno::Errno::EFAULT.negative()
+        && copy_hits_after == copy_hits_before + 2
+        && (cpu::read_rflags() & cpu::RFLAGS_AC) == 0;
+    if raw_fixups_ok {
+        kprintln!(
+            "[PASS] M2C-05: raw REP MOVSB unmapped-source and RO-destination #PFs returned -EFAULT; saved/live AC cleared, landing pad has no data-memory access"
+        );
+    } else {
+        kprintln!(
+            "[FAIL] M2C-05: raw_source={} raw_destination={} fixups={} AC_clear={}",
+            raw_unmapped,
+            raw_read_only,
+            copy_hits_after.saturating_sub(copy_hits_before),
+            (cpu::read_rflags() & cpu::RFLAGS_AC) == 0
+        );
+        failures += 1;
+    }
+
+    // Destroy the first address space only after switching CR3 back to the master root.
+    unsafe { space1.activate_master(); }
+    let space1_destroyed = space1.destroy(alloc).is_ok()
+        && (mm::read_cr3() & PTE_ADDR_MASK) == master_pml4;
+    let code_alias_restored = matches!(
+        lookup_effective(table_access, master_pml4, hhdm_code_va),
+        Some((p, true, false, false)) if p == code_frame.addr
+    );
+    if !space1_destroyed || !code_alias_restored {
+        kprintln!(
+            "[FAIL] M2-C first teardown: destroyed={} code_alias_restored={}",
+            space1_destroyed,
+            code_alias_restored
+        );
+        qemu::exit_failure();
+    }
+
+    // Snapshot after the permanent shared HHDM huge-page split; that split is a master-kernel
+    // structure and must not be counted as a per-process leak.
+    let free_before_space2 = alloc.free_frames();
+    // Allocate P_A before the user root and intermediate page tables so it is the
+    // lowest newly allocated frame. Teardown then frees P_A first, allowing the
+    // deterministic lowest-free allocator to prove P_B == P_A exactly.
+    let p_a = match alloc.allocate_user_frame() {
+        Ok(frame) => frame,
+        Err(error) => {
+            kprintln!("[FAIL] M2C-06: dirty user-frame allocation failed: {:?}", error);
+            qemu::exit_failure();
+        }
+    };
+    let mut space2 = match mm::UserAddressSpace::create(alloc, master_pml4) {
+        Ok(space) => space,
+        Err(error) => {
+            kprintln!("[FAIL] M2C-06: second address-space creation failed: {:?}", error);
+            qemu::exit_failure();
+        }
+    };
+    if space2
+        .map_page(
+            alloc,
+            USER_MIN_ADDR,
+            p_a.addr,
+            PTE_USER | PTE_WRITABLE | PTE_NX,
+        )
+        .is_err()
+    {
+        kprintln!("[FAIL] M2C-06: mapping P_A as user RW+NX failed");
+        qemu::exit_failure();
+    }
+    unsafe { space2.activate(); }
+    let full_page_copy = usercopy::copy_to_user(&space2, USER_MIN_ADDR, &M2C_COPY_PATTERN).is_ok();
+    let p_a_virt = (PHYS_MAP_BASE + p_a.addr) as *const u64;
+    let mut dirty_pattern_ok = true;
+    for i in 0..512 {
+        if unsafe { core::ptr::read_volatile(p_a_virt.add(i)) } != 0xA5A5_A5A5_A5A5_A5A5 {
+            dirty_pattern_ok = false;
+            break;
+        }
+    }
+
+    unsafe { space2.activate_master(); }
+    let space2_destroyed = space2.destroy(alloc).is_ok();
+    let exact_free_count = alloc.free_frames() == free_before_space2;
+    let p_a_zero_after_destroy = (0..512).all(|i| unsafe {
+        core::ptr::read_volatile(p_a_virt.add(i)) == 0
+    });
+    let p_b = alloc.allocate();
+    let same_frame_reused = matches!(p_b, Ok(frame) if frame.addr == p_a.addr);
+    let p_b_zero = match p_b {
+        Ok(frame) => {
+            let ptr = (PHYS_MAP_BASE + frame.addr) as *const u64;
+            let mut zero = true;
+            for i in 0..512 {
+                if unsafe { core::ptr::read_volatile(ptr.add(i)) } != 0 {
+                    zero = false;
+                    break;
+                }
+            }
+            let _ = alloc.deallocate(frame.addr);
+            zero
+        }
+        Err(_) => false,
+    };
+    if space2_destroyed
+        && exact_free_count
+        && full_page_copy
+        && dirty_pattern_ok
+        && p_a_zero_after_destroy
+        && same_frame_reused
+        && p_b_zero
+    {
+        kprintln!(
+            "[PASS] M2C-06: master-CR3 teardown freed every private table/frame (free_frames exact); P_A={:#x} scrubbed and deterministically reused as P_B with 4096 zero bytes",
+            p_a.addr
+        );
+    } else {
+        kprintln!(
+            "[FAIL] M2C-06: destroyed={} exact_free={} full_copy={} dirty={} zero_after={} same_frame={} p_b_zero={}",
+            space2_destroyed,
+            exact_free_count,
+            full_page_copy,
+            dirty_pattern_ok,
+            p_a_zero_after_destroy,
+            same_frame_reused,
+            p_b_zero
+        );
+        failures += 1;
+    }
+
+    // Re-run the important M2-A/M2-B architecture invariants after user mappings are gone.
+    let final_scratch = unsafe { &mut *core::ptr::addr_of_mut!(AUDIT_SCRATCH) };
+    let master_audit_ok = audit_master_pml4(
+        table_access,
+        master_pml4,
+        sections,
+        runtime_stack,
+        final_scratch,
+    )
+    .is_ok();
+    let seven_guards_ok = priv_stacks
+        .as_array()
+        .iter()
+        .all(|stack| audit_kernel_stack(table_access, master_pml4, stack).is_ok());
+    let features = cpu::init_security_features();
+    let cpu_state_ok = features.smep_enabled
+        && features.smap_enabled
+        && !features.fsgsbase_enabled
+        && cpu::read_tr() == SEL_TSS
+        && cpu::read_gs_base() != 0;
+
+    let bp_before = idt::BREAKPOINT_HITS.load(Ordering::SeqCst);
+    idt::trigger_breakpoint();
+    let bp_regression_ok = idt::BREAKPOINT_HITS.load(Ordering::SeqCst) == bp_before + 1
+        && idt::BREAKPOINT_OK.load(Ordering::SeqCst);
+
+    idt::run_m2b_db_tf_normal_probe();
+    let tf_normal_clear = (cpu::read_rflags() & cpu::RFLAGS_TF) == 0;
+    let gs_after_probe = idt::run_m2b_db_tf_paranoid_probe();
+    let tf_paranoid_clear = (cpu::read_rflags() & cpu::RFLAGS_TF) == 0;
+    let db_regression_ok = idt::DB_NORMAL_OK.load(Ordering::SeqCst)
+        && idt::DB_PARANOID_OK.load(Ordering::SeqCst)
+        && tf_normal_clear
+        && tf_paranoid_clear
+        && gs_after_probe == 0
+        && cpu::read_gs_base() != 0;
+
+    let gp_regression_ok = unsafe { idt::aegis_m2b_probe_gp() } == 1
+        && idt::GP_PROBE_OK.load(Ordering::SeqCst);
+    let pf_regression_ok = unsafe { idt::aegis_m2b_probe_pf_ac() } == 1
+        && idt::PF_AC_PROBE_OK.load(Ordering::SeqCst)
+        && (cpu::read_rflags() & cpu::RFLAGS_AC) == 0;
+
+    if master_audit_ok
+        && seven_guards_ok
+        && cpu_state_ok
+        && bp_regression_ok
+        && db_regression_ok
+        && gp_regression_ok
+        && pf_regression_ok
+        && m1_regression_ok
+        && m2a_previous_ok
+        && m2b_previous_ok
+    {
+        kprintln!(
+            "[PASS] M2C-07: M2-A master W^X/stack guards + M2-B CPU, #BP, TF-#DB, #GP, #PF/AC + M1 regression reverified"
+        );
+    } else {
+        kprintln!(
+            "[FAIL] M2C-07: master_audit={} guards={} cpu={} bp={} db={} gp={} pf={} m1={} prior_m2a={} prior_m2b={}",
+            master_audit_ok,
+            seven_guards_ok,
+            cpu_state_ok,
+            bp_regression_ok,
+            db_regression_ok,
+            gp_regression_ok,
+            pf_regression_ok,
+            m1_regression_ok,
+            m2a_previous_ok,
+            m2b_previous_ok
+        );
+        failures += 1;
+    }
+
+    failures
 }

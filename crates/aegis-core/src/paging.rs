@@ -11,14 +11,24 @@
 use crate::memory::{PhysFrameAllocator, PhysRange, MAX_MANAGED_FRAMES, MAX_MANAGED_PHYS};
 use aegis_abi::layout::{
     align_down_4k, align_up_4k, HUGE_PAGE_SIZE, KERNEL_STACK_BASE, KERNEL_STACK_SIZE,
-    KERNEL_STACK_STRIDE, KERNEL_VIRT_OFFSET, PAGE_SIZE, PHYS_MAP_BASE, PHYS_MAP_MAX_PHYS,
-    StackAllocation,
+    KERNEL_STACK_STRIDE, KERNEL_VIRT_OFFSET, MAX_USER_COPY, PAGE_SIZE, PHYS_MAP_BASE,
+    PHYS_MAP_MAX_PHYS, StackAllocation, USER_MAX_ADDR, USER_MIN_ADDR,
+    USER_RESERVED_GAP_END, USER_RESERVED_GAP_START, USER_STACK_GUARD_BASE,
 };
 
 pub const PTE_PRESENT: u64 = 1 << 0;
 pub const PTE_WRITABLE: u64 = 1 << 1;
 pub const PTE_USER: u64 = 1 << 2;
-pub const PTE_HUGE: u64 = 1 << 7;
+pub const PTE_HUGE: u64 = 1 << 7; // PS in directories; PAT in 4 KiB leaf PTEs
+pub const PTE_PAT_4K: u64 = 1 << 7;
+pub const PTE_PAT_LARGE: u64 = 1 << 12;
+pub const PTE_PWT: u64 = 1 << 3;
+pub const PTE_PCD: u64 = 1 << 4;
+pub const PTE_ACCESSED: u64 = 1 << 5;
+pub const PTE_DIRTY: u64 = 1 << 6;
+pub const PTE_GLOBAL: u64 = 1 << 8;
+pub const PTE_2M_ADDR_MASK: u64 = PTE_ADDR_MASK & !(HUGE_PAGE_SIZE - 1);
+pub const PTE_1G_ADDR_MASK: u64 = PTE_ADDR_MASK & !((1u64 << 30) - 1);
 pub const PTE_NX: u64 = 1 << 63;
 pub const PTE_ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
 
@@ -29,6 +39,15 @@ pub enum PagingError {
     AlreadyMapped,
     WritableAndExecutableRejected,
     HugePageConflict,
+    InvalidUserAddress,
+    FrameNotAllocated,
+    FrameNotUserEligible,
+    FrameAlreadyMapped,
+    UserMappingInvariant,
+    InvalidHhdmAlias,
+    UnsupportedHugePage,
+    ActiveAddressSpace,
+    NotMapped,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -179,7 +198,7 @@ pub fn lookup_effective<A: PhysTableAccess>(
         return None;
     }
     if (e3 & PTE_HUGE) != 0 {
-        let phys = (e3 & PTE_ADDR_MASK) + (vaddr & 0x3FFF_FFFF);
+        let phys = (e3 & PTE_1G_ADDR_MASK) + (vaddr & 0x3FFF_FFFF);
         let w = (e4 & e3 & PTE_WRITABLE) != 0;
         let u = (e4 & e3 & PTE_USER) != 0;
         let x = ((e4 | e3) & PTE_NX) == 0;
@@ -190,7 +209,7 @@ pub fn lookup_effective<A: PhysTableAccess>(
         return None;
     }
     if (e2 & PTE_HUGE) != 0 {
-        let phys = (e2 & PTE_ADDR_MASK) + (vaddr & 0x1F_FFFF);
+        let phys = (e2 & PTE_2M_ADDR_MASK) + (vaddr & 0x1F_FFFF);
         let w = (e4 & e3 & e2 & PTE_WRITABLE) != 0;
         let u = (e4 & e3 & e2 & PTE_USER) != 0;
         let x = ((e4 | e3 | e2) & PTE_NX) == 0;
@@ -477,7 +496,7 @@ pub fn audit_master_pml4<A: PhysTableAccess>(
                             virt: canonical_vaddr(i4, i3, i2, 0),
                         });
                     }
-                    scratch.mark_2m(e2 & PTE_ADDR_MASK, w, x);
+                    scratch.mark_2m(e2 & PTE_2M_ADDR_MASK, w, x);
                     audited_2m += 1;
                     continue;
                 }
@@ -565,10 +584,776 @@ pub fn audit_master_pml4<A: PhysTableAccess>(
     })
 }
 
+
+// -----------------------------------------------------------------------------
+// M2-C: per-process user address spaces, shared-HHDM alias transitions,
+// user-buffer validation, and cross-address-space auditing.
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UserBufferError {
+    TooLarge,
+    AddressOverflow,
+    OutsideUserRange,
+    Unmapped,
+    NotUserAccessible,
+    ReadOnlyDestination,
+    UnsupportedHugePage,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UserAddressSpaceAuditError {
+    UpperHalfMismatch { pml4_index: usize },
+    UpperHalfUserAccessible { virt: u64 },
+    UserAddressOutsideRange { virt: u64 },
+    SupervisorMapping { virt: u64 },
+    WritableAndExecutableMapping { virt: u64 },
+    UnsupportedUserHugePage { virt: u64 },
+    WritableAndExecutableAlias { phys: u64 },
+    RodataWritableOrExecutable { phys: u64 },
+    KernelTextNotExecutable { phys: u64 },
+}
+
+#[derive(Clone, Copy)]
+struct NewUserTable {
+    parent_phys: u64,
+    parent_index: usize,
+    frame_phys: u64,
+}
+
+impl NewUserTable {
+    const EMPTY: Self = Self {
+        parent_phys: 0,
+        parent_index: 0,
+        frame_phys: 0,
+    };
+}
+
+fn rollback_user_tables<A: PhysTableAccess>(
+    access: &mut A,
+    alloc: &mut PhysFrameAllocator,
+    created: &mut [NewUserTable; 3],
+    count: &mut usize,
+) {
+    while *count != 0 {
+        *count -= 1;
+        let link = created[*count];
+        access.table_entries_mut(link.parent_phys)[link.parent_index] = 0;
+        access.zero_frame(link.frame_phys);
+        let _ = alloc.deallocate(link.frame_phys);
+    }
+}
+
+fn ensure_user_next_table<A: PhysTableAccess>(
+    access: &mut A,
+    alloc: &mut PhysFrameAllocator,
+    parent_phys: u64,
+    index: usize,
+    created: &mut [NewUserTable; 3],
+    count: &mut usize,
+) -> Result<u64, PagingError> {
+    let entry = access.table_entries(parent_phys)[index];
+    if (entry & PTE_PRESENT) != 0 {
+        if (entry & PTE_HUGE) != 0 {
+            return Err(PagingError::HugePageConflict);
+        }
+        // Never promote an existing supervisor/read-only subtree into a user-writable one.
+        if (entry & PTE_USER) == 0 || (entry & PTE_WRITABLE) == 0 {
+            return Err(PagingError::UserMappingInvariant);
+        }
+        return Ok(entry & PTE_ADDR_MASK);
+    }
+
+    if *count >= created.len() {
+        return Err(PagingError::OutOfMemory);
+    }
+    let frame = alloc.allocate().map_err(|_| PagingError::OutOfMemory)?;
+    access.zero_frame(frame.addr);
+    access.table_entries_mut(parent_phys)[index] =
+        frame.addr | PTE_PRESENT | PTE_WRITABLE | PTE_USER;
+    created[*count] = NewUserTable {
+        parent_phys,
+        parent_index: index,
+        frame_phys: frame.addr,
+    };
+    *count += 1;
+    Ok(frame.addr)
+}
+
+/// Returns the 4 KiB PTE location and value, rejecting 1 GiB/2 MiB user leaves.
+fn user_leaf_entry<A: PhysTableAccess>(
+    access: &A,
+    pml4_phys: u64,
+    vaddr: u64,
+) -> Result<(u64, usize, u64, u64, u64), PagingError> {
+    let e4 = access.table_entries(pml4_phys)[pml4_index(vaddr)];
+    if (e4 & PTE_PRESENT) == 0 {
+        return Err(PagingError::NotMapped);
+    }
+    if (e4 & PTE_HUGE) != 0 {
+        return Err(PagingError::UnsupportedHugePage);
+    }
+    let pdpt_phys = e4 & PTE_ADDR_MASK;
+    let e3 = access.table_entries(pdpt_phys)[pdpt_index(vaddr)];
+    if (e3 & PTE_PRESENT) == 0 {
+        return Err(PagingError::NotMapped);
+    }
+    if (e3 & PTE_HUGE) != 0 {
+        return Err(PagingError::UnsupportedHugePage);
+    }
+    let pd_phys = e3 & PTE_ADDR_MASK;
+    let e2 = access.table_entries(pd_phys)[pd_index(vaddr)];
+    if (e2 & PTE_PRESENT) == 0 {
+        return Err(PagingError::NotMapped);
+    }
+    if (e2 & PTE_HUGE) != 0 {
+        return Err(PagingError::UnsupportedHugePage);
+    }
+    let pt_phys = e2 & PTE_ADDR_MASK;
+    let index = pt_index(vaddr);
+    let e1 = access.table_entries(pt_phys)[index];
+    if (e1 & PTE_PRESENT) == 0 {
+        return Err(PagingError::NotMapped);
+    }
+    Ok((pt_phys, index, e1, e4, e3 & e2))
+}
+
+#[inline]
+fn user_page_allowed(page: u64) -> bool {
+    if !page.is_multiple_of(PAGE_SIZE) || page < USER_MIN_ADDR {
+        return false;
+    }
+    let Some(end) = page.checked_add(PAGE_SIZE) else {
+        return false;
+    };
+    let last = end - 1;
+    if last > USER_MAX_ADDR {
+        return false;
+    }
+    // M2 keeps the declared future-mmap gap and initial stack guard unmapped.
+    if page <= USER_RESERVED_GAP_END && end > USER_RESERVED_GAP_START {
+        return false;
+    }
+    if page == USER_STACK_GUARD_BASE {
+        return false;
+    }
+    true
+}
+
+/// Create a process PML4 with a zeroed low half and an exact copy of the master upper half.
+/// Upper-half page tables remain shared; only PML4[0..255] is private to this address space.
+pub fn create_user_pml4<A: PhysTableAccess>(
+    access: &mut A,
+    alloc: &mut PhysFrameAllocator,
+    master_pml4_phys: u64,
+) -> Result<u64, PagingError> {
+    for index in 256..512 {
+        if (access.table_entries(master_pml4_phys)[index] & PTE_USER) != 0 {
+            return Err(PagingError::UserMappingInvariant);
+        }
+    }
+    let frame = alloc.allocate().map_err(|_| PagingError::OutOfMemory)?;
+    access.zero_frame(frame.addr);
+    for index in 256..512 {
+        let entry = access.table_entries(master_pml4_phys)[index];
+        access.table_entries_mut(frame.addr)[index] = entry;
+    }
+    Ok(frame.addr)
+}
+
+fn split_hhdm_1g<A: PhysTableAccess>(
+    access: &mut A,
+    alloc: &mut PhysFrameAllocator,
+    pdpt_phys: u64,
+    pdpt_index_value: usize,
+    old_entry: u64,
+    invalidate: &mut impl FnMut(u64),
+) -> Result<u64, PagingError> {
+    if (old_entry & PTE_USER) != 0 {
+        return Err(PagingError::InvalidHhdmAlias);
+    }
+    let pd_frame = alloc.allocate().map_err(|_| PagingError::OutOfMemory)?;
+    access.zero_frame(pd_frame.addr);
+    let base = old_entry & PTE_1G_ADDR_MASK;
+    let mut flags = old_entry & !(PTE_ADDR_MASK | PTE_HUGE);
+    if (old_entry & PTE_PAT_LARGE) != 0 {
+        flags |= PTE_PAT_LARGE;
+    }
+    for index in 0..512 {
+        access.table_entries_mut(pd_frame.addr)[index] =
+            (base + (index as u64) * HUGE_PAGE_SIZE) | flags | PTE_HUGE;
+    }
+    let dir_flags = PTE_PRESENT
+        | PTE_WRITABLE
+        | (old_entry & (PTE_PWT | PTE_PCD | PTE_ACCESSED | PTE_NX));
+    access.table_entries_mut(pdpt_phys)[pdpt_index_value] = pd_frame.addr | dir_flags;
+    invalidate(PHYS_MAP_BASE + (base & !((1u64 << 30) - 1)));
+    Ok(pd_frame.addr)
+}
+
+/// Downgrade one physical frame's shared HHDM alias to R+NX. A huge mapping is split by
+/// populating the replacement page table completely (including the target RO+NX PTE) before
+/// publishing the parent entry. The callback issues INVLPG in the currently active CR3.
+fn downgrade_hhdm_alias<A: PhysTableAccess>(
+    access: &mut A,
+    alloc: &mut PhysFrameAllocator,
+    master_pml4_phys: u64,
+    phys: u64,
+    invalidate: &mut impl FnMut(u64),
+) -> Result<(), PagingError> {
+    if !phys.is_multiple_of(PAGE_SIZE) || phys >= PHYS_MAP_MAX_PHYS {
+        return Err(PagingError::UnalignedAddress);
+    }
+    let hhdm = PHYS_MAP_BASE + phys;
+    let e4 = access.table_entries(master_pml4_phys)[pml4_index(hhdm)];
+    if (e4 & PTE_PRESENT) == 0 || (e4 & PTE_USER) != 0 || (e4 & PTE_HUGE) != 0 {
+        return Err(PagingError::InvalidHhdmAlias);
+    }
+    let pdpt_phys = e4 & PTE_ADDR_MASK;
+    let mut e3 = access.table_entries(pdpt_phys)[pdpt_index(hhdm)];
+    if (e3 & PTE_PRESENT) == 0 || (e3 & PTE_USER) != 0 {
+        return Err(PagingError::InvalidHhdmAlias);
+    }
+    if (e3 & PTE_HUGE) != 0 {
+        let pd_phys = split_hhdm_1g(
+            access,
+            alloc,
+            pdpt_phys,
+            pdpt_index(hhdm),
+            e3,
+            invalidate,
+        )?;
+        e3 = pd_phys | PTE_PRESENT | PTE_WRITABLE;
+    }
+    let pd_phys = e3 & PTE_ADDR_MASK;
+    let pd_index_value = pd_index(hhdm);
+    let e2 = access.table_entries(pd_phys)[pd_index_value];
+    if (e2 & PTE_PRESENT) == 0 || (e2 & PTE_USER) != 0 {
+        return Err(PagingError::InvalidHhdmAlias);
+    }
+
+    if (e2 & PTE_HUGE) != 0 {
+        // Allocator-owned general RAM must have had a writable, NX HHDM alias.
+        if (e2 & PTE_WRITABLE) == 0 || (e2 & PTE_NX) == 0 {
+            return Err(PagingError::InvalidHhdmAlias);
+        }
+        let pt_frame = alloc.allocate().map_err(|_| PagingError::OutOfMemory)?;
+        access.zero_frame(pt_frame.addr);
+        let base = e2 & PTE_2M_ADDR_MASK;
+        let mut common_flags = e2 & !(PTE_ADDR_MASK | PTE_HUGE);
+        if (e2 & PTE_PAT_LARGE) != 0 {
+            common_flags |= PTE_PAT_4K;
+        }
+        for index in 0..512 {
+            let page_phys = base + (index as u64) * PAGE_SIZE;
+            let mut flags = common_flags;
+            if page_phys == phys {
+                flags &= !(PTE_WRITABLE | PTE_USER);
+                flags |= PTE_PRESENT | PTE_NX;
+            }
+            access.table_entries_mut(pt_frame.addr)[index] = page_phys | flags;
+        }
+        let dir_flags = PTE_PRESENT
+            | PTE_WRITABLE
+            | (e2 & (PTE_PWT | PTE_PCD | PTE_ACCESSED | PTE_NX));
+        access.table_entries_mut(pd_phys)[pd_index_value] = pt_frame.addr | dir_flags;
+        invalidate(PHYS_MAP_BASE + (phys & !(HUGE_PAGE_SIZE - 1)));
+        invalidate(hhdm);
+        return Ok(());
+    }
+
+    let pt_phys = e2 & PTE_ADDR_MASK;
+    let index = pt_index(hhdm);
+    let old_pte = access.table_entries(pt_phys)[index];
+    if (old_pte & PTE_PRESENT) == 0
+        || (old_pte & PTE_ADDR_MASK) != phys
+        || (old_pte & PTE_WRITABLE) == 0
+        || (old_pte & PTE_NX) == 0
+    {
+        return Err(PagingError::InvalidHhdmAlias);
+    }
+    let new_pte = (old_pte & !(PTE_WRITABLE | PTE_USER)) | PTE_PRESENT | PTE_NX;
+    access.table_entries_mut(pt_phys)[index] = new_pte;
+    invalidate(hhdm);
+    Ok(())
+}
+
+fn restore_hhdm_alias<A: PhysTableAccess>(
+    access: &mut A,
+    master_pml4_phys: u64,
+    phys: u64,
+    invalidate: &mut impl FnMut(u64),
+) -> Result<(), PagingError> {
+    let hhdm = PHYS_MAP_BASE + phys;
+    let e4 = access.table_entries(master_pml4_phys)[pml4_index(hhdm)];
+    if (e4 & PTE_PRESENT) == 0 || (e4 & (PTE_USER | PTE_HUGE)) != 0 {
+        return Err(PagingError::InvalidHhdmAlias);
+    }
+    let pdpt_phys = e4 & PTE_ADDR_MASK;
+    let e3 = access.table_entries(pdpt_phys)[pdpt_index(hhdm)];
+    if (e3 & PTE_PRESENT) == 0 || (e3 & (PTE_USER | PTE_HUGE)) != 0 {
+        return Err(PagingError::InvalidHhdmAlias);
+    }
+    let pd_phys = e3 & PTE_ADDR_MASK;
+    let e2 = access.table_entries(pd_phys)[pd_index(hhdm)];
+    if (e2 & PTE_PRESENT) == 0 || (e2 & (PTE_USER | PTE_HUGE)) != 0 {
+        return Err(PagingError::InvalidHhdmAlias);
+    }
+    let pt_phys = e2 & PTE_ADDR_MASK;
+    let index = pt_index(hhdm);
+    let old_pte = access.table_entries(pt_phys)[index];
+    if (old_pte & PTE_PRESENT) == 0
+        || (old_pte & PTE_ADDR_MASK) != phys
+        || (old_pte & PTE_WRITABLE) != 0
+        || (old_pte & PTE_NX) == 0
+    {
+        return Err(PagingError::InvalidHhdmAlias);
+    }
+    let new_pte = (old_pte & !PTE_USER) | PTE_PRESENT | PTE_WRITABLE | PTE_NX;
+    access.table_entries_mut(pt_phys)[index] = new_pte;
+    invalidate(hhdm);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)] // explicit roots, address, flags, and invalidation callback are architectural inputs
+pub fn map_user_page<A: PhysTableAccess>(
+    access: &mut A,
+    alloc: &mut PhysFrameAllocator,
+    master_pml4_phys: u64,
+    user_pml4_phys: u64,
+    vaddr: u64,
+    paddr: u64,
+    leaf_flags: u64,
+    mut invalidate: impl FnMut(u64),
+) -> Result<(), PagingError> {
+    if !vaddr.is_multiple_of(PAGE_SIZE) || !paddr.is_multiple_of(PAGE_SIZE) {
+        return Err(PagingError::UnalignedAddress);
+    }
+    if (user_pml4_phys & PTE_ADDR_MASK) == (master_pml4_phys & PTE_ADDR_MASK) {
+        return Err(PagingError::UserMappingInvariant);
+    }
+    if !user_page_allowed(vaddr)
+        || (leaf_flags & PTE_USER) == 0
+        || (leaf_flags & !(PTE_USER | PTE_WRITABLE | PTE_NX)) != 0
+    {
+        return Err(PagingError::InvalidUserAddress);
+    }
+    for index in 256..512 {
+        if access.table_entries(user_pml4_phys)[index]
+            != access.table_entries(master_pml4_phys)[index]
+        {
+            return Err(PagingError::UserMappingInvariant);
+        }
+    }
+    let writable = (leaf_flags & PTE_WRITABLE) != 0;
+    let executable = (leaf_flags & PTE_NX) == 0;
+    if writable && executable {
+        return Err(PagingError::WritableAndExecutableRejected);
+    }
+    if alloc.is_reserved(paddr) || !alloc.is_allocated(paddr) {
+        return Err(PagingError::FrameNotAllocated);
+    }
+    if !alloc.is_user_eligible(paddr) {
+        return Err(PagingError::FrameNotUserEligible);
+    }
+    if alloc.is_user_mapped(paddr) {
+        return Err(PagingError::FrameAlreadyMapped);
+    }
+    if lookup_effective(access, user_pml4_phys, vaddr).is_some() {
+        return Err(PagingError::AlreadyMapped);
+    }
+
+    let mut created = [NewUserTable::EMPTY; 3];
+    let mut created_count = 0usize;
+    let pdpt = match ensure_user_next_table(
+        access, alloc, user_pml4_phys, pml4_index(vaddr), &mut created, &mut created_count,
+    ) {
+        Ok(v) => v,
+        Err(e) => {
+            rollback_user_tables(access, alloc, &mut created, &mut created_count);
+            return Err(e);
+        }
+    };
+    let pd = match ensure_user_next_table(
+        access, alloc, pdpt, pdpt_index(vaddr), &mut created, &mut created_count,
+    ) {
+        Ok(v) => v,
+        Err(e) => {
+            rollback_user_tables(access, alloc, &mut created, &mut created_count);
+            return Err(e);
+        }
+    };
+    let pt = match ensure_user_next_table(
+        access, alloc, pd, pd_index(vaddr), &mut created, &mut created_count,
+    ) {
+        Ok(v) => v,
+        Err(e) => {
+            rollback_user_tables(access, alloc, &mut created, &mut created_count);
+            return Err(e);
+        }
+    };
+    let leaf_index = pt_index(vaddr);
+    if (access.table_entries(pt)[leaf_index] & PTE_PRESENT) != 0 {
+        rollback_user_tables(access, alloc, &mut created, &mut created_count);
+        return Err(PagingError::AlreadyMapped);
+    }
+
+    if alloc.claim_user_mapping(paddr).is_err() {
+        rollback_user_tables(access, alloc, &mut created, &mut created_count);
+        return Err(PagingError::FrameAlreadyMapped);
+    }
+    if executable {
+        if let Err(e) = downgrade_hhdm_alias(access, alloc, master_pml4_phys, paddr, &mut invalidate) {
+            let _ = alloc.release_user_mapping(paddr);
+            rollback_user_tables(access, alloc, &mut created, &mut created_count);
+            return Err(e);
+        }
+    }
+    access.table_entries_mut(pt)[leaf_index] = paddr | PTE_PRESENT | (leaf_flags & !PTE_HUGE);
+    // Flush any stale translation for the newly populated user virtual page.
+    invalidate(vaddr);
+    Ok(())
+}
+
+pub fn validate_user_buffer<A: PhysTableAccess>(
+    access: &A,
+    user_pml4_phys: u64,
+    ptr: u64,
+    len: usize,
+    write_to_user: bool,
+) -> Result<(), UserBufferError> {
+    if len == 0 {
+        return Ok(());
+    }
+    if len > MAX_USER_COPY {
+        return Err(UserBufferError::TooLarge);
+    }
+    let last = ptr
+        .checked_add((len - 1) as u64)
+        .ok_or(UserBufferError::AddressOverflow)?;
+    if ptr < USER_MIN_ADDR || last > USER_MAX_ADDR {
+        return Err(UserBufferError::OutsideUserRange);
+    }
+
+    let mut page = align_down_4k(ptr);
+    let last_page = align_down_4k(last);
+    loop {
+        if !user_page_allowed(page) {
+            return Err(UserBufferError::OutsideUserRange);
+        }
+        let (pt_phys, index, leaf, e4, dirs) =
+            user_leaf_entry(access, user_pml4_phys, page)
+                .map_err(|e| match e {
+                    PagingError::UnsupportedHugePage => UserBufferError::UnsupportedHugePage,
+                    _ => UserBufferError::Unmapped,
+                })?;
+        let _ = (pt_phys, index);
+        if (e4 & PTE_USER) == 0 || (dirs & PTE_USER) == 0 || (leaf & PTE_USER) == 0 {
+            return Err(UserBufferError::NotUserAccessible);
+        }
+        if write_to_user
+            && ((e4 & PTE_WRITABLE) == 0
+                || (dirs & PTE_WRITABLE) == 0
+                || (leaf & PTE_WRITABLE) == 0)
+        {
+            return Err(UserBufferError::ReadOnlyDestination);
+        }
+        if page == last_page {
+            break;
+        }
+        page = page.checked_add(PAGE_SIZE).ok_or(UserBufferError::AddressOverflow)?;
+    }
+    Ok(())
+}
+
+pub fn unmap_user_page<A: PhysTableAccess>(
+    access: &mut A,
+    alloc: &mut PhysFrameAllocator,
+    master_pml4_phys: u64,
+    user_pml4_phys: u64,
+    vaddr: u64,
+    mut invalidate: impl FnMut(u64),
+) -> Result<u64, PagingError> {
+    if !vaddr.is_multiple_of(PAGE_SIZE) || !user_page_allowed(vaddr)
+        || (user_pml4_phys & PTE_ADDR_MASK) == (master_pml4_phys & PTE_ADDR_MASK)
+    {
+        return Err(PagingError::InvalidUserAddress);
+    }
+    let (pt_phys, index, leaf, e4, dirs) = user_leaf_entry(access, user_pml4_phys, vaddr)?;
+    if (e4 & PTE_USER) == 0 || (dirs & PTE_USER) == 0 || (leaf & PTE_USER) == 0 {
+        return Err(PagingError::UserMappingInvariant);
+    }
+    let phys = leaf & PTE_ADDR_MASK;
+    if !alloc.is_user_mapped(phys) {
+        return Err(PagingError::UserMappingInvariant);
+    }
+    let executable = (leaf & PTE_NX) == 0;
+    access.table_entries_mut(pt_phys)[index] = 0;
+    invalidate(vaddr);
+    if executable {
+        restore_hhdm_alias(access, master_pml4_phys, phys, &mut invalidate)?;
+    }
+    alloc.release_user_mapping(phys).map_err(|_| PagingError::UserMappingInvariant)?;
+    access.zero_frame(phys);
+    alloc.deallocate(phys).map_err(|_| PagingError::UserMappingInvariant)?;
+    Ok(phys)
+}
+
+pub fn destroy_user_address_space<A: PhysTableAccess>(
+    access: &mut A,
+    alloc: &mut PhysFrameAllocator,
+    user_pml4_phys: u64,
+    master_pml4_phys: u64,
+    active_pml4_phys: u64,
+    mut invalidate: impl FnMut(u64),
+) -> Result<(), PagingError> {
+    let user_root = user_pml4_phys & PTE_ADDR_MASK;
+    let master_root = master_pml4_phys & PTE_ADDR_MASK;
+    let active_root = active_pml4_phys & PTE_ADDR_MASK;
+    if active_root != master_root || user_root == master_root {
+        return Err(PagingError::ActiveAddressSpace);
+    }
+    for index in 256..512 {
+        if access.table_entries(user_root)[index] != access.table_entries(master_root)[index]
+            || (access.table_entries(user_root)[index] & PTE_USER) != 0
+        {
+            return Err(PagingError::UserMappingInvariant);
+        }
+    }
+
+    for i4 in 0..256 {
+        let e4 = access.table_entries(user_root)[i4];
+        if (e4 & PTE_PRESENT) == 0 {
+            continue;
+        }
+        if (e4 & (PTE_USER | PTE_HUGE)) != PTE_USER {
+            return Err(PagingError::UserMappingInvariant);
+        }
+        let pdpt_phys = e4 & PTE_ADDR_MASK;
+        for i3 in 0..512 {
+            let e3 = access.table_entries(pdpt_phys)[i3];
+            if (e3 & PTE_PRESENT) == 0 {
+                continue;
+            }
+            if (e3 & (PTE_USER | PTE_HUGE)) != PTE_USER {
+                return Err(PagingError::UnsupportedHugePage);
+            }
+            let pd_phys = e3 & PTE_ADDR_MASK;
+            for i2 in 0..512 {
+                let e2 = access.table_entries(pd_phys)[i2];
+                if (e2 & PTE_PRESENT) == 0 {
+                    continue;
+                }
+                if (e2 & (PTE_USER | PTE_HUGE)) != PTE_USER {
+                    return Err(PagingError::UnsupportedHugePage);
+                }
+                let pt_phys = e2 & PTE_ADDR_MASK;
+                for i1 in 0..512 {
+                    let leaf = access.table_entries(pt_phys)[i1];
+                    if (leaf & PTE_PRESENT) == 0 {
+                        continue;
+                    }
+                    if (leaf & PTE_USER) == 0 || (leaf & PTE_GLOBAL) != 0 {
+                        return Err(PagingError::UserMappingInvariant);
+                    }
+                    let vaddr = canonical_vaddr(i4, i3, i2, i1);
+                    if !user_page_allowed(vaddr) {
+                        return Err(PagingError::InvalidUserAddress);
+                    }
+                    let phys = leaf & PTE_ADDR_MASK;
+                    if !alloc.is_user_mapped(phys) {
+                        return Err(PagingError::UserMappingInvariant);
+                    }
+                    let executable = (leaf & PTE_NX) == 0;
+                    access.table_entries_mut(pt_phys)[i1] = 0;
+                    invalidate(vaddr);
+                    if executable {
+                        restore_hhdm_alias(access, master_root, phys, &mut invalidate)?;
+                    }
+                    alloc.release_user_mapping(phys).map_err(|_| PagingError::UserMappingInvariant)?;
+                    access.zero_frame(phys);
+                    alloc.deallocate(phys).map_err(|_| PagingError::UserMappingInvariant)?;
+                }
+                access.table_entries_mut(pd_phys)[i2] = 0;
+                access.zero_frame(pt_phys);
+                alloc.deallocate(pt_phys).map_err(|_| PagingError::UserMappingInvariant)?;
+            }
+            access.table_entries_mut(pdpt_phys)[i3] = 0;
+            access.zero_frame(pd_phys);
+            alloc.deallocate(pd_phys).map_err(|_| PagingError::UserMappingInvariant)?;
+        }
+        access.table_entries_mut(user_root)[i4] = 0;
+        access.zero_frame(pdpt_phys);
+        alloc.deallocate(pdpt_phys).map_err(|_| PagingError::UserMappingInvariant)?;
+    }
+
+    access.zero_frame(user_root);
+    alloc.deallocate(user_root).map_err(|_| PagingError::UserMappingInvariant)?;
+    Ok(())
+}
+
+pub fn audit_user_pml4<A: PhysTableAccess>(
+    access: &A,
+    user_pml4_phys: u64,
+    master_pml4_phys: u64,
+    sections: &KernelSectionLayout,
+    scratch: &mut AliasAuditScratch,
+) -> Result<AliasAuditSummary, UserAddressSpaceAuditError> {
+    scratch.reset();
+    let user_root = access.table_entries(user_pml4_phys);
+    let master_root = access.table_entries(master_pml4_phys);
+    for (index, (&user_entry, &master_entry)) in
+        user_root.iter().zip(master_root.iter()).enumerate().skip(256)
+    {
+        if user_entry != master_entry {
+            return Err(UserAddressSpaceAuditError::UpperHalfMismatch { pml4_index: index });
+        }
+    }
+
+    let mut audited_4k = 0usize;
+    let mut audited_2m = 0usize;
+    for (i4, &e4) in user_root.iter().enumerate() {
+        if (e4 & PTE_PRESENT) == 0 {
+            continue;
+        }
+        let user_half = i4 < 256;
+        if user_half && (e4 & PTE_USER) == 0 {
+            return Err(UserAddressSpaceAuditError::SupervisorMapping {
+                virt: canonical_vaddr(i4, 0, 0, 0),
+            });
+        }
+        if !user_half && (e4 & PTE_USER) != 0 {
+            return Err(UserAddressSpaceAuditError::UpperHalfUserAccessible {
+                virt: canonical_vaddr(i4, 0, 0, 0),
+            });
+        }
+        let pdpt = access.table_entries(e4 & PTE_ADDR_MASK);
+        for (i3, &e3) in pdpt.iter().enumerate() {
+            if (e3 & PTE_PRESENT) == 0 {
+                continue;
+            }
+            let v3 = canonical_vaddr(i4, i3, 0, 0);
+            if user_half && (e3 & PTE_USER) == 0 {
+                return Err(UserAddressSpaceAuditError::SupervisorMapping { virt: v3 });
+            }
+            if !user_half && (e3 & PTE_USER) != 0 {
+                return Err(UserAddressSpaceAuditError::UpperHalfUserAccessible { virt: v3 });
+            }
+            if (e3 & PTE_HUGE) != 0 {
+                if user_half {
+                    return Err(UserAddressSpaceAuditError::UnsupportedUserHugePage { virt: v3 });
+                }
+                let writable = (e4 & e3 & PTE_WRITABLE) != 0;
+                let executable = ((e4 | e3) & PTE_NX) == 0;
+                let base = e3 & PTE_1G_ADDR_MASK;
+                let mut off = 0u64;
+                while off < (1u64 << 30) && base + off < MAX_MANAGED_PHYS {
+                    scratch.mark_2m(base + off, writable, executable);
+                    audited_2m += 1;
+                    off += HUGE_PAGE_SIZE;
+                }
+                continue;
+            }
+            let pd = access.table_entries(e3 & PTE_ADDR_MASK);
+            for (i2, &e2) in pd.iter().enumerate() {
+                if (e2 & PTE_PRESENT) == 0 {
+                    continue;
+                }
+                let v2 = canonical_vaddr(i4, i3, i2, 0);
+                if user_half && (e2 & PTE_USER) == 0 {
+                    return Err(UserAddressSpaceAuditError::SupervisorMapping { virt: v2 });
+                }
+                if !user_half && (e2 & PTE_USER) != 0 {
+                    return Err(UserAddressSpaceAuditError::UpperHalfUserAccessible { virt: v2 });
+                }
+                if (e2 & PTE_HUGE) != 0 {
+                    if user_half {
+                        return Err(UserAddressSpaceAuditError::UnsupportedUserHugePage { virt: v2 });
+                    }
+                    let writable = (e4 & e3 & e2 & PTE_WRITABLE) != 0;
+                    let executable = ((e4 | e3 | e2) & PTE_NX) == 0;
+                    scratch.mark_2m(e2 & PTE_2M_ADDR_MASK, writable, executable);
+                    audited_2m += 1;
+                    continue;
+                }
+                let pt = access.table_entries(e2 & PTE_ADDR_MASK);
+                for (i1, &leaf) in pt.iter().enumerate() {
+                    if (leaf & PTE_PRESENT) == 0 {
+                        continue;
+                    }
+                    let virt = canonical_vaddr(i4, i3, i2, i1);
+                    let writable = (e4 & e3 & e2 & leaf & PTE_WRITABLE) != 0;
+                    let executable = ((e4 | e3 | e2 | leaf) & PTE_NX) == 0;
+                    let user = (e4 & e3 & e2 & leaf & PTE_USER) != 0;
+                    if user_half {
+                        if !user {
+                            return Err(UserAddressSpaceAuditError::SupervisorMapping { virt });
+                        }
+                        if !user_page_allowed(virt) || virt > USER_MAX_ADDR {
+                            return Err(UserAddressSpaceAuditError::UserAddressOutsideRange { virt });
+                        }
+                        if writable && executable {
+                            return Err(UserAddressSpaceAuditError::WritableAndExecutableMapping { virt });
+                        }
+                    } else if user || (leaf & PTE_USER) != 0 {
+                        return Err(UserAddressSpaceAuditError::UpperHalfUserAccessible { virt });
+                    }
+                    scratch.mark_frame(leaf & PTE_ADDR_MASK, writable, executable);
+                    audited_4k += 1;
+                }
+            }
+        }
+    }
+
+    let mut exec_frames = 0usize;
+    let mut write_frames = 0usize;
+    for word in 0..scratch.seen_writable.len() {
+        let writable = scratch.seen_writable[word];
+        let executable = scratch.seen_executable[word];
+        let both = writable & executable;
+        if both != 0 {
+            let bit = both.trailing_zeros() as usize;
+            let phys = ((word * 64 + bit) as u64) * PAGE_SIZE;
+            return Err(UserAddressSpaceAuditError::WritableAndExecutableAlias { phys });
+        }
+        exec_frames += executable.count_ones() as usize;
+        write_frames += writable.count_ones() as usize;
+    }
+
+    let mut text = align_down_4k(sections.text_phys.start);
+    let text_end = align_up_4k(sections.text_phys.end).unwrap_or(sections.text_phys.end);
+    while text < text_end {
+        let idx = (text / PAGE_SIZE) as usize;
+        if (scratch.seen_executable[idx / 64] & (1u64 << (idx % 64))) == 0 {
+            return Err(UserAddressSpaceAuditError::KernelTextNotExecutable { phys: text });
+        }
+        text += PAGE_SIZE;
+    }
+    let mut rodata = align_down_4k(sections.rodata_phys.start);
+    let rodata_end = align_up_4k(sections.rodata_phys.end).unwrap_or(sections.rodata_phys.end);
+    while rodata < rodata_end {
+        let idx = (rodata / PAGE_SIZE) as usize;
+        let mask = 1u64 << (idx % 64);
+        if (scratch.seen_writable[idx / 64] & mask) != 0
+            || (scratch.seen_executable[idx / 64] & mask) != 0
+        {
+            return Err(UserAddressSpaceAuditError::RodataWritableOrExecutable { phys: rodata });
+        }
+        rodata += PAGE_SIZE;
+    }
+    Ok(AliasAuditSummary {
+        audited_4k_pages: audited_4k,
+        audited_2m_pages: audited_2m,
+        executable_frames: exec_frames,
+        writable_frames: write_frames,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::memory::ReservationPlanner;
+    use aegis_abi::layout::{USER_NULL_GUARD_END, USER_STACK_BOTTOM};
 
     struct MockPhysMem {
         frames: Vec<[u64; 512]>,
@@ -693,4 +1478,236 @@ mod tests {
         let mut scratch = AliasAuditScratch::new();
         assert!(audit_master_pml4(&mem, pml4, &sections, &slot0, &mut scratch).is_ok());
     }
+
+    fn user_test_fixture() -> (MockPhysMem, PhysFrameAllocator, u64, KernelSectionLayout, StackAllocation) {
+        let mut mem = MockPhysMem::new(2048); // 8 MiB mock RAM
+        let sections = KernelSectionLayout {
+            boot_phys: PhysRange::new(0x0010_0000, 0x0010_2000),
+            text_phys: PhysRange::new(0x0010_2000, 0x0010_6000),
+            rodata_phys: PhysRange::new(0x0010_6000, 0x0010_8000),
+            data_bss_phys: PhysRange::new(0x0010_8000, 0x0010_C000),
+            full_kernel_phys: PhysRange::new(0x0010_0000, 0x0010_C000),
+        };
+        let mut planner = ReservationPlanner::new();
+        planner.add_available(0, 0x0080_0000).unwrap();
+        planner.reserve(0, 0x0010_0000).unwrap();
+        planner.reserve(sections.full_kernel_phys.start, sections.full_kernel_phys.end).unwrap();
+        // Keep every frame below 2 MiB unavailable so test-owned frames are first allocated
+        // inside a genuine 2 MiB HHDM huge-page leaf.
+        planner.reserve(0x0010_C000, 0x0020_0000).unwrap();
+        let mut alloc = PhysFrameAllocator::new_all_reserved();
+        alloc.init_from_planner(&planner);
+        let (master, stack) =
+            build_master_kernel_pml4(&mut mem, &mut alloc, &sections, 0x0080_0000, false).unwrap();
+        (mem, alloc, master, sections, stack)
+    }
+
+    #[test]
+    fn m2c_create_map_splits_hhdm_and_audits_global_wx() {
+        let (mut mem, mut alloc, master, sections, _) = user_test_fixture();
+        let master_high = *mem.table_entries(master);
+        let user_root = create_user_pml4(&mut mem, &mut alloc, master).unwrap();
+        assert!(mem.table_entries(user_root)[..256].iter().all(|&entry| entry == 0));
+        for (index, (&user_entry, &master_entry)) in mem
+            .table_entries(user_root)
+            .iter()
+            .zip(master_high.iter())
+            .enumerate()
+            .skip(256)
+        {
+            assert_eq!(user_entry, master_entry, "upper-half entry {index} differs");
+        }
+
+        let code = alloc.allocate_user_frame().unwrap();
+        assert!(code.addr >= 0x0020_0000 && code.addr < 0x0040_0000);
+        let mut invalidated = Vec::new();
+        map_user_page(
+            &mut mem, &mut alloc, master, user_root,
+            USER_MIN_ADDR, code.addr, PTE_USER,
+            |va| invalidated.push(va),
+        ).unwrap();
+
+        let (user_phys, user_w, user_x, user_u) =
+            lookup_effective(&mem, user_root, USER_MIN_ADDR).unwrap();
+        assert_eq!(user_phys, code.addr);
+        assert!(!user_w && user_x && user_u);
+
+        let (alias_phys, alias_w, alias_x, alias_u) =
+            lookup_effective(&mem, master, PHYS_MAP_BASE + code.addr).unwrap();
+        assert_eq!(alias_phys, code.addr);
+        assert!(!alias_w && !alias_x && !alias_u);
+
+        let (neighbor_phys, neighbor_w, neighbor_x, neighbor_u) =
+            lookup_effective(&mem, master, PHYS_MAP_BASE + code.addr + PAGE_SIZE).unwrap();
+        assert_eq!(neighbor_phys, code.addr + PAGE_SIZE);
+        assert!(neighbor_w && !neighbor_x && !neighbor_u);
+        assert!(invalidated.contains(&(PHYS_MAP_BASE + (code.addr & !(HUGE_PAGE_SIZE - 1)))));
+        assert!(invalidated.contains(&(PHYS_MAP_BASE + code.addr)));
+
+        let mut scratch = AliasAuditScratch::new();
+        audit_user_pml4(&mem, user_root, master, &sections, &mut scratch).unwrap();
+
+        // Corrupt only the shared HHDM alias; the cross-half audit must catch W+X.
+        let hhdm = PHYS_MAP_BASE + code.addr;
+        let e4 = mem.table_entries(master)[pml4_index(hhdm)];
+        let e3 = mem.table_entries(e4 & PTE_ADDR_MASK)[pdpt_index(hhdm)];
+        let e2 = mem.table_entries(e3 & PTE_ADDR_MASK)[pd_index(hhdm)];
+        let pt = e2 & PTE_ADDR_MASK;
+        mem.table_entries_mut(pt)[pt_index(hhdm)] |= PTE_WRITABLE;
+        assert_eq!(
+            audit_user_pml4(&mem, user_root, master, &sections, &mut scratch),
+            Err(UserAddressSpaceAuditError::WritableAndExecutableAlias { phys: code.addr })
+        );
+    }
+
+    #[test]
+    fn m2c_user_buffer_validation_checks_every_page_and_permission() {
+        let (mut mem, mut alloc, master, _, _) = user_test_fixture();
+        let user_root = create_user_pml4(&mut mem, &mut alloc, master).unwrap();
+        let rw = alloc.allocate_user_frame().unwrap();
+        let ro = alloc.allocate_user_frame().unwrap();
+        map_user_page(
+            &mut mem, &mut alloc, master, user_root,
+            USER_MIN_ADDR + PAGE_SIZE, rw.addr,
+            PTE_USER | PTE_WRITABLE | PTE_NX, |_| {},
+        ).unwrap();
+        map_user_page(
+            &mut mem, &mut alloc, master, user_root,
+            USER_MIN_ADDR + 3 * PAGE_SIZE, ro.addr,
+            PTE_USER | PTE_NX, |_| {},
+        ).unwrap();
+
+        assert_eq!(validate_user_buffer(&mem, user_root, USER_MIN_ADDR + PAGE_SIZE + 8, 64, false), Ok(()));
+        assert_eq!(validate_user_buffer(&mem, user_root, USER_MIN_ADDR + PAGE_SIZE + 8, 64, true), Ok(()));
+        assert_eq!(validate_user_buffer(&mem, user_root, USER_MIN_ADDR + 3 * PAGE_SIZE, 8, false), Ok(()));
+        assert_eq!(validate_user_buffer(&mem, user_root, USER_MIN_ADDR + 3 * PAGE_SIZE, 8, true), Err(UserBufferError::ReadOnlyDestination));
+        assert_eq!(validate_user_buffer(&mem, user_root, PHYS_MAP_BASE, 8, false), Err(UserBufferError::OutsideUserRange));
+        assert_eq!(validate_user_buffer(&mem, user_root, USER_MIN_ADDR, 8, false), Err(UserBufferError::Unmapped));
+        assert_eq!(validate_user_buffer(&mem, user_root, USER_MIN_ADDR + PAGE_SIZE * 2 - 4, 8, false), Err(UserBufferError::Unmapped));
+        assert_eq!(validate_user_buffer(&mem, user_root, u64::MAX - 3, 8, false), Err(UserBufferError::AddressOverflow));
+        assert_eq!(validate_user_buffer(&mem, user_root, USER_MIN_ADDR, MAX_USER_COPY + 1, false), Err(UserBufferError::TooLarge));
+        assert_eq!(validate_user_buffer(&mem, user_root, u64::MAX, 0, false), Ok(()));
+        assert_eq!(validate_user_buffer(&mem, user_root, 0x003F_FFFF, 2, false), Err(UserBufferError::OutsideUserRange));
+        assert_eq!(validate_user_buffer(&mem, user_root, USER_STACK_BOTTOM - PAGE_SIZE, PAGE_SIZE as usize, false), Err(UserBufferError::OutsideUserRange));
+        assert_eq!(validate_user_buffer(&mem, user_root, USER_MAX_ADDR, 2, false), Err(UserBufferError::OutsideUserRange));
+    }
+
+    #[test]
+    fn m2c_exclusive_user_frame_ownership_prevents_double_mapping() {
+        let (mut mem, mut alloc, master, _, _) = user_test_fixture();
+        let user_a = create_user_pml4(&mut mem, &mut alloc, master).unwrap();
+        let user_b = create_user_pml4(&mut mem, &mut alloc, master).unwrap();
+        let kernel_only_frame = alloc.allocate().unwrap();
+        assert_eq!(
+            map_user_page(
+                &mut mem, &mut alloc, master, user_a, USER_MIN_ADDR,
+                kernel_only_frame.addr, PTE_USER | PTE_WRITABLE | PTE_NX, |_| {},
+            ),
+            Err(PagingError::FrameNotUserEligible)
+        );
+        alloc.deallocate(kernel_only_frame.addr).unwrap();
+
+        let frame = alloc.allocate_user_frame().unwrap();
+        map_user_page(
+            &mut mem, &mut alloc, master, user_a, USER_MIN_ADDR,
+            frame.addr, PTE_USER | PTE_WRITABLE | PTE_NX, |_| {},
+        ).unwrap();
+        assert_eq!(
+            map_user_page(
+                &mut mem, &mut alloc, master, user_b, USER_MIN_ADDR,
+                frame.addr, PTE_USER | PTE_NX, |_| {},
+            ),
+            Err(PagingError::FrameAlreadyMapped)
+        );
+        assert_eq!(
+            map_user_page(
+                &mut mem, &mut alloc, master, user_a, USER_NULL_GUARD_END - PAGE_SIZE,
+                frame.addr + PAGE_SIZE, PTE_USER | PTE_WRITABLE | PTE_NX, |_| {},
+            ),
+            Err(PagingError::InvalidUserAddress)
+        );
+        assert_eq!(
+            map_user_page(
+                &mut mem, &mut alloc, master, user_a, USER_MIN_ADDR + PAGE_SIZE,
+                frame.addr + PAGE_SIZE, PTE_USER | PTE_WRITABLE, |_| {},
+            ),
+            Err(PagingError::WritableAndExecutableRejected)
+        );
+    }
+
+    #[test]
+    fn m2c_unmap_restores_alias_scrubs_and_reuses_exact_frame() {
+        let (mut mem, mut alloc, master, _, _) = user_test_fixture();
+        let user_root = create_user_pml4(&mut mem, &mut alloc, master).unwrap();
+        let code = alloc.allocate_user_frame().unwrap();
+        map_user_page(
+            &mut mem, &mut alloc, master, user_root,
+            USER_MIN_ADDR, code.addr, PTE_USER, |_| {},
+        ).unwrap();
+        mem.frames[(code.addr / PAGE_SIZE) as usize].fill(0xA5A5_A5A5_A5A5_A5A5);
+        let mut invalidated = Vec::new();
+        assert_eq!(
+            unmap_user_page(&mut mem, &mut alloc, master, user_root, USER_MIN_ADDR, |va| invalidated.push(va)),
+            Ok(code.addr)
+        );
+        assert!(invalidated.contains(&USER_MIN_ADDR));
+        assert!(invalidated.contains(&(PHYS_MAP_BASE + code.addr)));
+        let (_, writable, executable, user) =
+            lookup_effective(&mem, master, PHYS_MAP_BASE + code.addr).unwrap();
+        assert!(writable && !executable && !user);
+        assert!(mem.frames[(code.addr / PAGE_SIZE) as usize].iter().all(|&word| word == 0));
+        assert!(!alloc.is_user_mapped(code.addr));
+        let reused = alloc.allocate().unwrap();
+        assert_eq!(reused.addr, code.addr);
+    }
+
+    #[test]
+    fn m2c_teardown_requires_master_active_frees_every_private_frame_and_scrubs() {
+        let (mut mem, mut alloc, master, sections, _) = user_test_fixture();
+
+        // Permanently split one general-RAM HHDM 2 MiB leaf, then restore the alias and
+        // return the warm-up frame. This models the shared page-table cost before snapshot.
+        let warm = alloc.allocate().unwrap();
+        downgrade_hhdm_alias(&mut mem, &mut alloc, master, warm.addr, &mut |_| {}).unwrap();
+        restore_hhdm_alias(&mut mem, master, warm.addr, &mut |_| {}).unwrap();
+        alloc.deallocate(warm.addr).unwrap();
+        let baseline_free = alloc.free_frames();
+
+        let code = alloc.allocate_user_frame().unwrap();
+        assert_eq!(code.addr, warm.addr);
+        mem.frames[(code.addr / PAGE_SIZE) as usize].fill(0xA5A5_A5A5_A5A5_A5A5);
+        let user_root = create_user_pml4(&mut mem, &mut alloc, master).unwrap();
+        let rw = alloc.allocate_user_frame().unwrap();
+        map_user_page(&mut mem, &mut alloc, master, user_root, USER_MIN_ADDR, code.addr, PTE_USER, |_| {}).unwrap();
+        map_user_page(
+            &mut mem, &mut alloc, master, user_root, USER_MIN_ADDR + PAGE_SIZE,
+            rw.addr, PTE_USER | PTE_WRITABLE | PTE_NX, |_| {},
+        ).unwrap();
+        let mut scratch = AliasAuditScratch::new();
+        audit_user_pml4(&mem, user_root, master, &sections, &mut scratch).unwrap();
+
+        assert_eq!(
+            destroy_user_address_space(&mut mem, &mut alloc, user_root, master, user_root, |_| {}),
+            Err(PagingError::ActiveAddressSpace)
+        );
+        let shared_high = *mem.table_entries(master);
+        let mut invalidated = Vec::new();
+        destroy_user_address_space(
+            &mut mem, &mut alloc, user_root, master, master,
+            |va| invalidated.push(va),
+        ).unwrap();
+        assert_eq!(alloc.free_frames(), baseline_free);
+        assert_eq!(*mem.table_entries(master), shared_high);
+        assert!(invalidated.contains(&USER_MIN_ADDR));
+        assert!(invalidated.contains(&(USER_MIN_ADDR + PAGE_SIZE)));
+        assert!(invalidated.contains(&(PHYS_MAP_BASE + code.addr)));
+        assert!(mem.frames[(code.addr / PAGE_SIZE) as usize].iter().all(|&word| word == 0));
+        assert!(!alloc.is_user_mapped(code.addr));
+
+        // Lowest-frame allocator must hand the exact former user frame back first.
+        let p_b = alloc.allocate().unwrap();
+        assert_eq!(p_b.addr, code.addr);
+        assert!(mem.frames[(p_b.addr / PAGE_SIZE) as usize].iter().all(|&word| word == 0));
+    }
+
 }

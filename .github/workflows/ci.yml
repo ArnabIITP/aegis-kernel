@@ -2,7 +2,7 @@ name: Build & Boot Aegis Kernel (Independent OS CI)
 
 on:
   push:
-    branches: [main]
+    branches: [main, "milestone/*"]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -27,7 +27,7 @@ jobs:
         run: cargo clippy -p aegis-abi -p aegis-core --all-targets -- -D warnings
 
   bare-metal-qemu-boot:
-    name: Build Higher-Half Multiboot2 ISO & Verify M2-B in QEMU
+    name: Build Higher-Half Multiboot2 ISO & Verify M2-A/M2-B/M2-C in QEMU
     needs: core-tests
     runs-on: ubuntu-24.04
     steps:
@@ -49,15 +49,15 @@ jobs:
           chmod +x scripts/build-iso.sh scripts/run-qemu.sh
           ./scripts/build-iso.sh
 
-      - name: Boot aegis-kernel.iso in QEMU (-cpu qemu64,+smep,+smap) & verify M2-A + M2-B gates
+      - name: Boot aegis-kernel.iso in QEMU (-cpu qemu64,+smep,+smap) & verify M2-A + M2-B + M2-C gates
         run: |
           ./scripts/run-qemu.sh build/aegis-kernel.iso build/qemu-serial.log
-          echo "### Live Aegis Kernel M2-B QEMU Serial Output" >> "$GITHUB_STEP_SUMMARY"
+          echo "### Live Aegis Kernel M2-C QEMU Serial Output" >> "$GITHUB_STEP_SUMMARY"
           echo '```text' >> "$GITHUB_STEP_SUMMARY"
           cat build/qemu-serial.log >> "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload standalone aegis-kernel.iso & M2-B QEMU boot log
+      - name: Upload standalone aegis-kernel.iso & M2-C QEMU boot log
         uses: actions/upload-artifact@v4
         with:
           name: aegis-kernel-iso-and-qemu-log

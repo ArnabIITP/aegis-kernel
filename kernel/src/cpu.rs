@@ -18,6 +18,11 @@ pub const RFLAGS_AC: u64 = 1 << 18;
 #[no_mangle]
 pub static mut AEGIS_SMAP_ENABLED: u64 = 0;
 
+#[inline]
+pub fn smap_enabled() -> bool {
+    unsafe { core::ptr::read_volatile(core::ptr::addr_of!(AEGIS_SMAP_ENABLED)) != 0 }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CpuSecurityFeatures {
     pub max_basic_leaf: u32,
