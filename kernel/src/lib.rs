@@ -6,7 +6,7 @@ pub mod qemu;
 pub mod serial;
 
 use aegis_abi::layout::{
-    KERNEL_VIRT_OFFSET, PAGE_SIZE, PHYS_MAP_BASE, StackAllocation,
+    KERNEL_PHYS_BASE, KERNEL_VIRT_OFFSET, PAGE_SIZE, PHYS_MAP_BASE, StackAllocation,
 };
 use aegis_core::capability::{CapError, CapHandle, ObjectKind, Rights};
 use aegis_core::ipc::{IpcError, IpcRouter};
