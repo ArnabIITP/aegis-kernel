@@ -559,6 +559,22 @@ mod tests {
         assert_eq!(alloc.claim_user_mapping(0x0010_0000), Err(MemoryError::ReservedFrame));
         // A formerly allocated frame returned to the allocator is free, not reserved.
         assert_eq!(alloc.claim_user_mapping(frame.addr), Err(MemoryError::FrameNotAllocated));
+
+        // Generic kernel allocations must never be eligible for USER=1 leaf mappings.
+        let kernel_frame = alloc.allocate().unwrap();
+        assert!(!alloc.is_user_eligible(kernel_frame.addr));
+        assert_eq!(
+            alloc.claim_user_mapping(kernel_frame.addr),
+            Err(MemoryError::FrameNotUserEligible)
+        );
+        alloc.deallocate(kernel_frame.addr).unwrap();
+
+        // User eligibility is removed on free and can be re-established only through the
+        // dedicated user-data allocation API.
+        let next_user = alloc.allocate_user_frame().unwrap();
+        assert!(alloc.is_user_eligible(next_user.addr));
+        alloc.deallocate(next_user.addr).unwrap();
+        assert!(!alloc.is_user_eligible(next_user.addr));
     }
 
     #[test]
