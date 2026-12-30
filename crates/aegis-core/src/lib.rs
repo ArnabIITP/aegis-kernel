@@ -3,4 +3,6 @@
 pub mod capability;
 pub mod ipc;
 pub mod memory;
+pub mod multiboot2;
+pub mod paging;
 pub mod scheduler;
