@@ -42,6 +42,12 @@ pub struct Scheduler {
     cursor: usize,
 }
 
+impl Default for Scheduler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Scheduler {
     pub const fn new() -> Self {
         Self {
@@ -130,12 +136,10 @@ mod tests {
         assert_eq!(sched.schedule_next(), Some(sup));
         assert_eq!(sched.schedule_next(), Some(drv));
 
-        // Fault the driver domain; kernel & user-app keep running
         sched.fault_task(drv).unwrap();
         assert_eq!(sched.get(drv).unwrap().state, TaskState::Faulted);
         assert_eq!(sched.schedule_next(), Some(app));
 
-        // Supervisor restarts the faulted driver with a fresh empty CSpace
         let restarts = sched.restart_faulted_task(drv).unwrap();
         assert_eq!(restarts, 1);
         assert_eq!(sched.get(drv).unwrap().state, TaskState::Ready);
