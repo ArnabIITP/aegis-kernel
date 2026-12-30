@@ -25,8 +25,6 @@ use core::panic::PanicInfo;
 use core::sync::atomic::Ordering;
 
 extern "C" {
-    static __kernel_phys_start: u8;
-    static __boot_phys_end: u8;
     static __text_start: u8;
     static __text_end: u8;
     static __rodata_start: u8;
@@ -35,7 +33,6 @@ extern "C" {
     static __data_end: u8;
     static __bss_start: u8;
     static __bss_end: u8;
-    static __kernel_phys_end: u8;
     static high_boot_stack_bottom: u8;
     static high_boot_stack_top: u8;
 
