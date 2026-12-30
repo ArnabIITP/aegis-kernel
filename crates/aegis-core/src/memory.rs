@@ -530,7 +530,8 @@ mod tests {
         assert_eq!(alloc.release_user_mapping(frame.addr), Err(MemoryError::FrameNotUserMapped));
 
         assert_eq!(alloc.claim_user_mapping(0x0010_0000), Err(MemoryError::ReservedFrame));
-        assert_eq!(alloc.claim_user_mapping(0x0030_0000), Err(MemoryError::FrameNotAllocated));
+        // A formerly allocated frame returned to the allocator is free, not reserved.
+        assert_eq!(alloc.claim_user_mapping(frame.addr), Err(MemoryError::FrameNotAllocated));
     }
 
     #[test]
