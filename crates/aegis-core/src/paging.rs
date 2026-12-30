@@ -13,7 +13,8 @@ use aegis_abi::layout::{
     align_down_4k, align_up_4k, HUGE_PAGE_SIZE, KERNEL_STACK_BASE, KERNEL_STACK_SIZE,
     KERNEL_STACK_STRIDE, KERNEL_VIRT_OFFSET, MAX_USER_COPY, PAGE_SIZE, PHYS_MAP_BASE,
     PHYS_MAP_MAX_PHYS, StackAllocation, USER_ELF_MAX_ADDR, USER_MAX_ADDR, USER_MIN_ADDR,
-    USER_NULL_GUARD_END, USER_STACK_BOTTOM, USER_STACK_TOP,
+    USER_NULL_GUARD_END, USER_RESERVED_GAP_END, USER_RESERVED_GAP_START, USER_STACK_BOTTOM,
+    USER_STACK_GUARD_BASE, USER_STACK_TOP,
 };
 
 pub const PTE_PRESENT: u64 = 1 << 0;
@@ -726,7 +727,17 @@ fn user_page_allowed(page: u64) -> bool {
         return false;
     };
     let last = end - 1;
-    (last <= USER_ELF_MAX_ADDR) || (page >= USER_STACK_BOTTOM && end <= USER_STACK_TOP)
+    if last > USER_MAX_ADDR {
+        return false;
+    }
+    // M2 keeps the declared future-mmap gap and initial stack guard unmapped.
+    if page <= USER_RESERVED_GAP_END && end > USER_RESERVED_GAP_START {
+        return false;
+    }
+    if page == USER_STACK_GUARD_BASE {
+        return false;
+    }
+    true
 }
 
 /// Create a process PML4 with a zeroed low half and an exact copy of the master upper half.
@@ -822,6 +833,10 @@ fn downgrade_hhdm_alias<A: PhysTableAccess>(
     }
 
     if (e2 & PTE_HUGE) != 0 {
+        // Allocator-owned general RAM must have had a writable, NX HHDM alias.
+        if (e2 & PTE_WRITABLE) == 0 || (e2 & PTE_NX) == 0 {
+            return Err(PagingError::InvalidHhdmAlias);
+        }
         let pt_frame = alloc.allocate().map_err(|_| PagingError::OutOfMemory)?;
         access.zero_frame(pt_frame.addr);
         let base = e2 & PTE_2M_ADDR_MASK;
@@ -883,7 +898,11 @@ fn restore_hhdm_alias<A: PhysTableAccess>(
     let pt_phys = e2 & PTE_ADDR_MASK;
     let index = pt_index(hhdm);
     let old_pte = access.table_entries(pt_phys)[index];
-    if (old_pte & PTE_PRESENT) == 0 || (old_pte & PTE_ADDR_MASK) != phys {
+    if (old_pte & PTE_PRESENT) == 0
+        || (old_pte & PTE_ADDR_MASK) != phys
+        || (old_pte & PTE_WRITABLE) != 0
+        || (old_pte & PTE_NX) == 0
+    {
         return Err(PagingError::InvalidHhdmAlias);
     }
     let new_pte = (old_pte & !PTE_USER) | PTE_PRESENT | PTE_WRITABLE | PTE_NX;
@@ -1083,6 +1102,13 @@ pub fn destroy_user_address_space<A: PhysTableAccess>(
     let active_root = active_pml4_phys & PTE_ADDR_MASK;
     if active_root != master_root || user_root == master_root {
         return Err(PagingError::ActiveAddressSpace);
+    }
+    for index in 256..512 {
+        if access.table_entries(user_root)[index] != access.table_entries(master_root)[index]
+            || (access.table_entries(user_root)[index] & PTE_USER) != 0
+        {
+            return Err(PagingError::UserMappingInvariant);
+        }
     }
 
     for i4 in 0..256 {
