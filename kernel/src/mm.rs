@@ -44,10 +44,23 @@ pub fn scrub_phys_frame(phys: u64) -> bool {
     scrub_words_volatile(words)
 }
 
-/// Allocate a physical frame and scrub all 4,096 bytes with volatile writes before returning.
+/// Allocate a kernel-owned physical frame and scrub it before returning.
 pub fn alloc_zeroed_frame(alloc: &mut PhysFrameAllocator) -> Result<PhysFrame, MemoryError> {
     let frame = alloc.allocate()?;
     if !scrub_phys_frame(frame.addr) {
+        alloc.deallocate(frame.addr)?;
+        return Err(MemoryError::OutOfRange);
+    }
+    Ok(frame)
+}
+
+/// Allocate an explicitly user-eligible data frame and scrub all bytes before returning.
+pub fn alloc_zeroed_user_frame(
+    alloc: &mut PhysFrameAllocator,
+) -> Result<PhysFrame, MemoryError> {
+    let frame = alloc.allocate_user_frame()?;
+    if !scrub_phys_frame(frame.addr) {
+        alloc.deallocate(frame.addr)?;
         return Err(MemoryError::OutOfRange);
     }
     Ok(frame)
