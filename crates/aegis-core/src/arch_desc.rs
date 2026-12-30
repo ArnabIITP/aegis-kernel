@@ -137,7 +137,7 @@ pub const fn decode_tss_descriptor(low: u64, high: u64) -> (u64, u32, u8) {
 }
 
 /// 7-qword (56-byte) runtime GDT matching M2_SPEC v0.2.2 Section 4.1.
-#[repr(C, align(16))]
+#[repr(C, align(8))]
 #[derive(Clone, Copy)]
 pub struct Gdt64 {
     pub entries: [u64; 7],
