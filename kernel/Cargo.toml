@@ -1,0 +1,14 @@
+[package]
+name = "aegis-kernel"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Bare-metal x86_64 Rust no_std microkernel binary for Aegis Kernel."
+
+[lib]
+name = "aegis_kernel"
+crate-type = ["staticlib"]
+path = "src/lib.rs"
+
+[dependencies]
+aegis-core = { path = "../crates/aegis-core" }

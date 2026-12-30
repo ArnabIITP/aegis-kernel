@@ -1,0 +1,9 @@
+[package]
+name = "aegis-core"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Core no_std microkernel primitives for Aegis Kernel: physical frame allocator, capability engine, bounded IPC, and task scheduler."
+
+[features]
+default = []
