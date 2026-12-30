@@ -150,8 +150,6 @@ impl UserVmGuard {
                 "cli",
                 flags = out(reg) saved_rflags,
             );
-            // Flags restored to the caller by the saved value above; no red-zone assumptions.
-            );
         }
         while USER_VM_LOCK
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
