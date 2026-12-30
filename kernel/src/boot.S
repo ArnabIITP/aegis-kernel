@@ -208,3 +208,5 @@ global high_boot_stack_top
 high_boot_stack_bottom:
     resb 32768
 high_boot_stack_top:
+
+section .note.GNU-stack noalloc noexec nowrite progbits
