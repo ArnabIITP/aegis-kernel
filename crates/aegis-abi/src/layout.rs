@@ -92,7 +92,7 @@ mod tests {
         assert_eq!(((KERNEL_VIRT_OFFSET >> 30) & 0x1FF) as usize, 510);
 
         // KERNEL_STACK_BASE is numerically below KERNEL_VIRT_OFFSET (v0.2.2 check)
-        assert!(KERNEL_STACK_BASE < KERNEL_VIRT_OFFSET);
+        const { assert!(KERNEL_STACK_BASE < KERNEL_VIRT_OFFSET) };
 
         let stk = StackAllocation::new(KERNEL_STACK_BASE, KERNEL_STACK_SIZE);
         assert!(!stk.contains_rsp(stk.guard_base));
