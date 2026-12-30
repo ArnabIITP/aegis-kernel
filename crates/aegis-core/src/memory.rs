@@ -32,6 +32,10 @@ pub enum MemoryError {
     DoubleFree,
     RangeTableFull,
     ReservedFrame,
+    FrameNotAllocated,
+    FrameAlreadyUserMapped,
+    FrameNotUserMapped,
+    FrameStillUserMapped,
 }
 
 /// Half-open physical address interval `[start, end)`.
@@ -185,6 +189,8 @@ impl ReservationPlanner {
 pub struct PhysFrameAllocator {
     used_bitmap: [u64; MAX_MANAGED_FRAMES / 64],
     reserved_bitmap: [u64; MAX_MANAGED_FRAMES / 64],
+    /// Global ownership bitset: a physical frame may back at most one user leaf mapping.
+    user_mapped_bitmap: [u64; MAX_MANAGED_FRAMES / 64],
     total_free_capacity: usize,
     free_count: usize,
 }
@@ -200,6 +206,7 @@ impl PhysFrameAllocator {
         Self {
             used_bitmap: [!0u64; MAX_MANAGED_FRAMES / 64],
             reserved_bitmap: [!0u64; MAX_MANAGED_FRAMES / 64],
+            user_mapped_bitmap: [0u64; MAX_MANAGED_FRAMES / 64],
             total_free_capacity: 0,
             free_count: 0,
         }
@@ -209,6 +216,7 @@ impl PhysFrameAllocator {
     pub fn init_from_planner(&mut self, planner: &ReservationPlanner) {
         self.used_bitmap = [!0u64; MAX_MANAGED_FRAMES / 64];
         self.reserved_bitmap = [!0u64; MAX_MANAGED_FRAMES / 64];
+        self.user_mapped_bitmap = [0u64; MAX_MANAGED_FRAMES / 64];
         self.total_free_capacity = 0;
         self.free_count = 0;
 
@@ -273,6 +281,60 @@ impl PhysFrameAllocator {
         Err(MemoryError::OutOfMemory)
     }
 
+    /// True only for a currently allocated, non-reserved physical frame.
+    pub fn is_allocated(&self, addr: u64) -> bool {
+        if !addr.is_multiple_of(PAGE_SIZE) || addr >= MAX_MANAGED_PHYS {
+            return false;
+        }
+        let idx = (addr / PAGE_SIZE) as usize;
+        let mask = 1u64 << (idx % 64);
+        (self.reserved_bitmap[idx / 64] & mask) == 0
+            && (self.used_bitmap[idx / 64] & mask) != 0
+    }
+
+    /// True when this allocated frame is already owned by a user virtual mapping.
+    pub fn is_user_mapped(&self, addr: u64) -> bool {
+        if !addr.is_multiple_of(PAGE_SIZE) || addr >= MAX_MANAGED_PHYS {
+            return false;
+        }
+        let idx = (addr / PAGE_SIZE) as usize;
+        (self.user_mapped_bitmap[idx / 64] & (1u64 << (idx % 64))) != 0
+    }
+
+    /// Claim exclusive user-page ownership. This rejects free, reserved, and already-mapped frames.
+    pub fn claim_user_mapping(&mut self, addr: u64) -> Result<(), MemoryError> {
+        if self.is_reserved(addr) {
+            return Err(MemoryError::ReservedFrame);
+        }
+        if !self.is_allocated(addr) {
+            return Err(MemoryError::FrameNotAllocated);
+        }
+        if self.is_user_mapped(addr) {
+            return Err(MemoryError::FrameAlreadyUserMapped);
+        }
+        let idx = (addr / PAGE_SIZE) as usize;
+        self.user_mapped_bitmap[idx / 64] |= 1u64 << (idx % 64);
+        Ok(())
+    }
+
+    /// Release user ownership only after the PTE is cleared and its translation invalidated.
+    pub fn release_user_mapping(&mut self, addr: u64) -> Result<(), MemoryError> {
+        if !addr.is_multiple_of(PAGE_SIZE) || addr >= MAX_MANAGED_PHYS {
+            return Err(if addr >= MAX_MANAGED_PHYS {
+                MemoryError::OutOfRange
+            } else {
+                MemoryError::UnalignedAddress
+            });
+        }
+        let idx = (addr / PAGE_SIZE) as usize;
+        let mask = 1u64 << (idx % 64);
+        if (self.user_mapped_bitmap[idx / 64] & mask) == 0 {
+            return Err(MemoryError::FrameNotUserMapped);
+        }
+        self.user_mapped_bitmap[idx / 64] &= !mask;
+        Ok(())
+    }
+
     pub fn deallocate(&mut self, addr: u64) -> Result<(), MemoryError> {
         if !addr.is_multiple_of(PAGE_SIZE) {
             return Err(MemoryError::UnalignedAddress);
@@ -289,6 +351,9 @@ impl PhysFrameAllocator {
         }
         if (self.used_bitmap[word] & mask) == 0 {
             return Err(MemoryError::DoubleFree);
+        }
+        if (self.user_mapped_bitmap[word] & mask) != 0 {
+            return Err(MemoryError::FrameStillUserMapped);
         }
         self.used_bitmap[word] &= !mask;
         self.free_count += 1;
@@ -443,6 +508,29 @@ mod tests {
             count += 1;
         }
         assert_eq!(count, alloc.total_usable_frames());
+    }
+
+    #[test]
+    fn user_frame_ownership_is_exclusive_and_blocks_free_until_release() {
+        let mut p = ReservationPlanner::new();
+        p.add_available(0x0020_0000, 0x0021_0000).unwrap();
+        let mut alloc = PhysFrameAllocator::new_all_reserved();
+        alloc.init_from_planner(&p);
+
+        let frame = alloc.allocate().unwrap();
+        assert!(alloc.is_allocated(frame.addr));
+        assert!(!alloc.is_user_mapped(frame.addr));
+        alloc.claim_user_mapping(frame.addr).unwrap();
+        assert!(alloc.is_user_mapped(frame.addr));
+        assert_eq!(alloc.claim_user_mapping(frame.addr), Err(MemoryError::FrameAlreadyUserMapped));
+        assert_eq!(alloc.deallocate(frame.addr), Err(MemoryError::FrameStillUserMapped));
+        alloc.release_user_mapping(frame.addr).unwrap();
+        assert!(!alloc.is_user_mapped(frame.addr));
+        alloc.deallocate(frame.addr).unwrap();
+        assert_eq!(alloc.release_user_mapping(frame.addr), Err(MemoryError::FrameNotUserMapped));
+
+        assert_eq!(alloc.claim_user_mapping(0x0010_0000), Err(MemoryError::ReservedFrame));
+        assert_eq!(alloc.claim_user_mapping(0x0030_0000), Err(MemoryError::FrameNotAllocated));
     }
 
     #[test]
