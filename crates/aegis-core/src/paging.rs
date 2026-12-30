@@ -41,6 +41,7 @@ pub enum PagingError {
     HugePageConflict,
     InvalidUserAddress,
     FrameNotAllocated,
+    FrameNotUserEligible,
     FrameAlreadyMapped,
     UserMappingInvariant,
     InvalidHhdmAlias,
@@ -952,6 +953,9 @@ pub fn map_user_page<A: PhysTableAccess>(
     if alloc.is_reserved(paddr) || !alloc.is_allocated(paddr) {
         return Err(PagingError::FrameNotAllocated);
     }
+    if !alloc.is_user_eligible(paddr) {
+        return Err(PagingError::FrameNotUserEligible);
+    }
     if alloc.is_user_mapped(paddr) {
         return Err(PagingError::FrameAlreadyMapped);
     }
@@ -1514,7 +1518,7 @@ mod tests {
             assert_eq!(user_entry, master_entry, "upper-half entry {index} differs");
         }
 
-        let code = alloc.allocate().unwrap();
+        let code = alloc.allocate_user_frame().unwrap();
         assert!(code.addr >= 0x0020_0000 && code.addr < 0x0040_0000);
         let mut invalidated = Vec::new();
         map_user_page(
@@ -1560,8 +1564,8 @@ mod tests {
     fn m2c_user_buffer_validation_checks_every_page_and_permission() {
         let (mut mem, mut alloc, master, _, _) = user_test_fixture();
         let user_root = create_user_pml4(&mut mem, &mut alloc, master).unwrap();
-        let rw = alloc.allocate().unwrap();
-        let ro = alloc.allocate().unwrap();
+        let rw = alloc.allocate_user_frame().unwrap();
+        let ro = alloc.allocate_user_frame().unwrap();
         map_user_page(
             &mut mem, &mut alloc, master, user_root,
             USER_MIN_ADDR + PAGE_SIZE, rw.addr,
@@ -1593,7 +1597,7 @@ mod tests {
         let (mut mem, mut alloc, master, _, _) = user_test_fixture();
         let user_a = create_user_pml4(&mut mem, &mut alloc, master).unwrap();
         let user_b = create_user_pml4(&mut mem, &mut alloc, master).unwrap();
-        let frame = alloc.allocate().unwrap();
+        let frame = alloc.allocate_user_frame().unwrap();
         map_user_page(
             &mut mem, &mut alloc, master, user_a, USER_MIN_ADDR,
             frame.addr, PTE_USER | PTE_WRITABLE | PTE_NX, |_| {},
@@ -1625,7 +1629,7 @@ mod tests {
     fn m2c_unmap_restores_alias_scrubs_and_reuses_exact_frame() {
         let (mut mem, mut alloc, master, _, _) = user_test_fixture();
         let user_root = create_user_pml4(&mut mem, &mut alloc, master).unwrap();
-        let code = alloc.allocate().unwrap();
+        let code = alloc.allocate_user_frame().unwrap();
         map_user_page(
             &mut mem, &mut alloc, master, user_root,
             USER_MIN_ADDR, code.addr, PTE_USER, |_| {},
@@ -1659,11 +1663,11 @@ mod tests {
         alloc.deallocate(warm.addr).unwrap();
         let baseline_free = alloc.free_frames();
 
-        let code = alloc.allocate().unwrap();
+        let code = alloc.allocate_user_frame().unwrap();
         assert_eq!(code.addr, warm.addr);
         mem.frames[(code.addr / PAGE_SIZE) as usize].fill(0xA5A5_A5A5_A5A5_A5A5);
         let user_root = create_user_pml4(&mut mem, &mut alloc, master).unwrap();
-        let rw = alloc.allocate().unwrap();
+        let rw = alloc.allocate_user_frame().unwrap();
         map_user_page(&mut mem, &mut alloc, master, user_root, USER_MIN_ADDR, code.addr, PTE_USER, |_| {}).unwrap();
         map_user_page(
             &mut mem, &mut alloc, master, user_root, USER_MIN_ADDR + PAGE_SIZE,
