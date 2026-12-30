@@ -149,7 +149,8 @@ impl UserVmGuard {
                 "pop {flags}",
                 "cli",
                 flags = out(reg) saved_rflags,
-                options(nostack)
+            );
+            // Flags restored to the caller by the saved value above; no red-zone assumptions.
             );
         }
         while USER_VM_LOCK
@@ -166,14 +167,14 @@ impl Drop for UserVmGuard {
     fn drop(&mut self) {
         USER_VM_LOCK.store(false, Ordering::Release);
         if (self.saved_rflags & (1 << 9)) != 0 {
-            unsafe { asm!("sti", options(nostack, preserves_flags)); }
+            unsafe { asm!("sti", options(nostack)); }
         }
     }
 }
 
 /// Kernel-side owner of one user PML4. It does not imply a CPL3 task exists or that this
 /// address space may be entered from user mode (that remains M2-D).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct UserAddressSpace {
     root_phys: u64,
     master_phys: u64,
