@@ -18,6 +18,9 @@ ld -n -T kernel/linker.ld \
     build/boot.o \
     target/x86_64-unknown-none/release/libaegis_kernel.a
 
+if command -v readelf >/dev/null 2>&1; then
+    readelf -S build/aegis-kernel.elf
+fi
 if command -v grub-file >/dev/null 2>&1; then
     grub-file --is-x86-multiboot2 build/aegis-kernel.elf
     echo "==> Verified valid Multiboot2 ELF header!"
