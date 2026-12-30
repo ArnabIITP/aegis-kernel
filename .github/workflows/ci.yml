@@ -2,7 +2,7 @@ name: Build & Boot Aegis Kernel (Independent OS CI)
 
 on:
   push:
-    branches: [main, milestone/m2-c]
+    branches: [main, "milestone/*"]
   pull_request:
     branches: [main]
   workflow_dispatch:
