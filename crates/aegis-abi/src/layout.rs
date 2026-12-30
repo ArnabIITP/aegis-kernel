@@ -7,6 +7,11 @@ pub const HUGE_PAGE_SIZE: u64 = 2 * 1024 * 1024; // 2 MiB
 pub const USER_NULL_GUARD_END: u64 = 0x0000_0000_0040_0000;
 pub const USER_MIN_ADDR: u64 = 0x0000_0000_0040_0000;
 pub const USER_ELF_MAX_ADDR: u64 = 0x0000_3FFF_FFFF_FFFF;
+/// Reserved, intentionally unmapped range between fixed ELF and initial stack regions.
+pub const USER_RESERVED_GAP_START: u64 = 0x0000_4000_0000_0000;
+pub const USER_RESERVED_GAP_END: u64 = 0x0000_7FFF_BFFE_EFFF;
+/// Maximum single copy_from_user/copy_to_user operation (M2_SPEC v0.2.2 §5.2).
+pub const MAX_USER_COPY: usize = 4096;
 pub const USER_STACK_GUARD_BASE: u64 = 0x0000_7FFF_BFFE_F000;
 pub const USER_STACK_BOTTOM: u64 = 0x0000_7FFF_BFFF_0000;
 pub const USER_STACK_TOP: u64 = 0x0000_7FFF_C000_0000;
