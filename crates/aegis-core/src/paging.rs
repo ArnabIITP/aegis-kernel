@@ -910,6 +910,7 @@ fn restore_hhdm_alias<A: PhysTableAccess>(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)] // explicit roots, address, flags, and invalidation callback are architectural inputs
 pub fn map_user_page<A: PhysTableAccess>(
     access: &mut A,
     alloc: &mut PhysFrameAllocator,
@@ -1193,29 +1194,33 @@ pub fn audit_user_pml4<A: PhysTableAccess>(
     scratch.reset();
     let user_root = access.table_entries(user_pml4_phys);
     let master_root = access.table_entries(master_pml4_phys);
-    for index in 256..512 {
-        if user_root[index] != master_root[index] {
+    for (index, (&user_entry, &master_entry)) in
+        user_root.iter().zip(master_root.iter()).enumerate().skip(256)
+    {
+        if user_entry != master_entry {
             return Err(UserAddressSpaceAuditError::UpperHalfMismatch { pml4_index: index });
         }
     }
 
     let mut audited_4k = 0usize;
     let mut audited_2m = 0usize;
-    for i4 in 0..512 {
-        let e4 = user_root[i4];
+    for (i4, &e4) in user_root.iter().enumerate() {
         if (e4 & PTE_PRESENT) == 0 {
             continue;
         }
         let user_half = i4 < 256;
         if user_half && (e4 & PTE_USER) == 0 {
-            return Err(UserAddressSpaceAuditError::SupervisorMapping { virt: canonical_vaddr(i4, 0, 0, 0) });
+            return Err(UserAddressSpaceAuditError::SupervisorMapping {
+                virt: canonical_vaddr(i4, 0, 0, 0),
+            });
         }
         if !user_half && (e4 & PTE_USER) != 0 {
-            return Err(UserAddressSpaceAuditError::UpperHalfUserAccessible { virt: canonical_vaddr(i4, 0, 0, 0) });
+            return Err(UserAddressSpaceAuditError::UpperHalfUserAccessible {
+                virt: canonical_vaddr(i4, 0, 0, 0),
+            });
         }
         let pdpt = access.table_entries(e4 & PTE_ADDR_MASK);
-        for i3 in 0..512 {
-            let e3 = pdpt[i3];
+        for (i3, &e3) in pdpt.iter().enumerate() {
             if (e3 & PTE_PRESENT) == 0 {
                 continue;
             }
@@ -1242,8 +1247,7 @@ pub fn audit_user_pml4<A: PhysTableAccess>(
                 continue;
             }
             let pd = access.table_entries(e3 & PTE_ADDR_MASK);
-            for i2 in 0..512 {
-                let e2 = pd[i2];
+            for (i2, &e2) in pd.iter().enumerate() {
                 if (e2 & PTE_PRESENT) == 0 {
                     continue;
                 }
@@ -1265,8 +1269,7 @@ pub fn audit_user_pml4<A: PhysTableAccess>(
                     continue;
                 }
                 let pt = access.table_entries(e2 & PTE_ADDR_MASK);
-                for i1 in 0..512 {
-                    let leaf = pt[i1];
+                for (i1, &leaf) in pt.iter().enumerate() {
                     if (leaf & PTE_PRESENT) == 0 {
                         continue;
                     }
@@ -1496,11 +1499,15 @@ mod tests {
         let (mut mem, mut alloc, master, sections, _) = user_test_fixture();
         let master_high = *mem.table_entries(master);
         let user_root = create_user_pml4(&mut mem, &mut alloc, master).unwrap();
-        for i in 0..256 {
-            assert_eq!(mem.table_entries(user_root)[i], 0);
-        }
-        for i in 256..512 {
-            assert_eq!(mem.table_entries(user_root)[i], master_high[i]);
+        assert!(mem.table_entries(user_root)[..256].iter().all(|&entry| entry == 0));
+        for (index, (&user_entry, &master_entry)) in mem
+            .table_entries(user_root)
+            .iter()
+            .zip(master_high.iter())
+            .enumerate()
+            .skip(256)
+        {
+            assert_eq!(user_entry, master_entry, "upper-half entry {index} differs");
         }
 
         let code = alloc.allocate().unwrap();
