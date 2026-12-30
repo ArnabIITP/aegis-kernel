@@ -34,10 +34,11 @@ __aegis_user_copy_end:
     ret
 
 ; Entered only from the kernel #PF fixup path, after saved AC has been cleared.
-; It performs no memory access and defensively clears AC again when SMAP is active.
+; The dispatcher places 1 in saved RAX iff SMAP is active. This landing pad performs
+; no memory access, defensively clears AC, and returns -EFAULT.
 __aegis_user_copy_fault:
-    cmp qword [rel AEGIS_SMAP_ENABLED], 0
-    je .fault_return
+    test rax, rax
+    jz .fault_return
     clac
 .fault_return:
     mov rax, -14
