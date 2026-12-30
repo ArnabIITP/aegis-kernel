@@ -1,5 +1,8 @@
-//! Capability-Based Security Engine (Zero Ambient Authority).
-//! Supports attenuation-only derivation, unforgeable generation tags, and cascading revocation.
+//! Capability-Table Data Structure (`CSpace`) with attenuation-only derivation and revocation.
+//!
+//! Milestone M1 scope: pure `no_std` capability table and rights logic.
+//! `mint()` is public to the kernel crate and unit tests; hardware-enforced Ring 0 / Ring 3
+//! isolation preventing untrusted user processes from invoking `mint()` begins in Milestone M2.
 
 pub const MAX_CAPS_PER_SPACE: usize = 32;
 
@@ -80,7 +83,8 @@ impl CSpace {
         }
     }
 
-    /// Mint a root capability (only callable by the Supervisor / Kernel).
+    /// Mint a root capability into this CSpace.
+    /// In M2+, CSpaces live strictly in Ring 0 kernel memory and `mint` is never exposed as a syscall.
     pub fn mint(
         &mut self,
         object_id: u32,
