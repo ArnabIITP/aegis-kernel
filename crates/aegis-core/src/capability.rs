@@ -66,6 +66,12 @@ pub struct CSpace {
     next_generation: u32,
 }
 
+impl Default for CSpace {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl CSpace {
     pub const fn new() -> Self {
         Self {
@@ -190,17 +196,14 @@ mod tests {
             .mint(42, ObjectKind::MemoryRegion, Rights::READ.union(Rights::GRANT))
             .unwrap();
 
-        // Attenuation succeeds
         let ro_only = cs.derive(ro_grant, Rights::READ).unwrap();
         assert!(cs.verify(ro_only, ObjectKind::MemoryRegion, Rights::READ).is_ok());
 
-        // Escalation to WRITE must be denied
         assert_eq!(
             cs.derive(ro_grant, Rights::READ.union(Rights::WRITE)),
             Err(CapError::EscalationDenied)
         );
 
-        // Forged generation must be denied
         let forged = CapHandle {
             slot: ro_only.slot,
             generation: ro_only.generation + 999,
@@ -210,7 +213,6 @@ mod tests {
             Err(CapError::InvalidOrRevoked)
         );
 
-        // Revocation invalidates handle permanently
         cs.revoke(ro_only).unwrap();
         assert_eq!(
             cs.verify(ro_only, ObjectKind::MemoryRegion, Rights::READ),
