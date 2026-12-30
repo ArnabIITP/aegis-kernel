@@ -104,16 +104,18 @@ pub extern "C" fn kmain(multiboot_magic: u64, multiboot_info_phys: u64) -> ! {
         boot_stk_bot,
         boot_stk_top,
     ) = unsafe {
+        let text_vs = sym_addr(&__text_start);
+        let bss_ve = sym_addr(&__bss_end);
         (
-            sym_addr(&__kernel_phys_start),
-            sym_addr(&__boot_phys_end),
-            sym_addr(&__text_start),
+            KERNEL_PHYS_BASE,
+            text_vs - KERNEL_VIRT_OFFSET,
+            text_vs,
             sym_addr(&__text_end),
             sym_addr(&__rodata_start),
             sym_addr(&__rodata_end),
             sym_addr(&__data_start),
-            sym_addr(&__bss_end),
-            sym_addr(&__kernel_phys_end),
+            bss_ve,
+            bss_ve - KERNEL_VIRT_OFFSET,
             sym_addr(&high_boot_stack_bottom),
             sym_addr(&high_boot_stack_top),
         )
