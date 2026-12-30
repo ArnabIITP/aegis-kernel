@@ -46,6 +46,7 @@ pub enum PagingError {
     InvalidHhdmAlias,
     UnsupportedHugePage,
     ActiveAddressSpace,
+    NotMapped,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -655,8 +656,9 @@ fn ensure_user_next_table<A: PhysTableAccess>(
         if (entry & PTE_HUGE) != 0 {
             return Err(PagingError::HugePageConflict);
         }
+        // Never promote an existing supervisor/read-only subtree into a user-writable one.
         if (entry & PTE_USER) == 0 || (entry & PTE_WRITABLE) == 0 {
-            access.table_entries_mut(parent_phys)[index] |= PTE_USER | PTE_WRITABLE;
+            return Err(PagingError::UserMappingInvariant);
         }
         return Ok(entry & PTE_ADDR_MASK);
     }
@@ -685,7 +687,7 @@ fn user_leaf_entry<A: PhysTableAccess>(
 ) -> Result<(u64, usize, u64, u64, u64), PagingError> {
     let e4 = access.table_entries(pml4_phys)[pml4_index(vaddr)];
     if (e4 & PTE_PRESENT) == 0 {
-        return Err(PagingError::AlreadyMapped);
+        return Err(PagingError::NotMapped);
     }
     if (e4 & PTE_HUGE) != 0 {
         return Err(PagingError::UnsupportedHugePage);
@@ -693,7 +695,7 @@ fn user_leaf_entry<A: PhysTableAccess>(
     let pdpt_phys = e4 & PTE_ADDR_MASK;
     let e3 = access.table_entries(pdpt_phys)[pdpt_index(vaddr)];
     if (e3 & PTE_PRESENT) == 0 {
-        return Err(PagingError::AlreadyMapped);
+        return Err(PagingError::NotMapped);
     }
     if (e3 & PTE_HUGE) != 0 {
         return Err(PagingError::UnsupportedHugePage);
@@ -701,7 +703,7 @@ fn user_leaf_entry<A: PhysTableAccess>(
     let pd_phys = e3 & PTE_ADDR_MASK;
     let e2 = access.table_entries(pd_phys)[pd_index(vaddr)];
     if (e2 & PTE_PRESENT) == 0 {
-        return Err(PagingError::AlreadyMapped);
+        return Err(PagingError::NotMapped);
     }
     if (e2 & PTE_HUGE) != 0 {
         return Err(PagingError::UnsupportedHugePage);
@@ -710,9 +712,9 @@ fn user_leaf_entry<A: PhysTableAccess>(
     let index = pt_index(vaddr);
     let e1 = access.table_entries(pt_phys)[index];
     if (e1 & PTE_PRESENT) == 0 {
-        return Err(PagingError::AlreadyMapped);
+        return Err(PagingError::NotMapped);
     }
-    Ok((pt_phys, index, e1, e4, e3 | e2))
+    Ok((pt_phys, index, e1, e4, e3 & e2))
 }
 
 #[inline]
@@ -903,8 +905,21 @@ pub fn map_user_page<A: PhysTableAccess>(
     if !vaddr.is_multiple_of(PAGE_SIZE) || !paddr.is_multiple_of(PAGE_SIZE) {
         return Err(PagingError::UnalignedAddress);
     }
-    if !user_page_allowed(vaddr) || (leaf_flags & PTE_USER) == 0 {
+    if (user_pml4_phys & PTE_ADDR_MASK) == (master_pml4_phys & PTE_ADDR_MASK) {
+        return Err(PagingError::UserMappingInvariant);
+    }
+    if !user_page_allowed(vaddr)
+        || (leaf_flags & PTE_USER) == 0
+        || (leaf_flags & !(PTE_USER | PTE_WRITABLE | PTE_NX)) != 0
+    {
         return Err(PagingError::InvalidUserAddress);
+    }
+    for index in 256..512 {
+        if access.table_entries(user_pml4_phys)[index]
+            != access.table_entries(master_pml4_phys)[index]
+        {
+            return Err(PagingError::UserMappingInvariant);
+        }
     }
     let writable = (leaf_flags & PTE_WRITABLE) != 0;
     let executable = (leaf_flags & PTE_NX) == 0;
@@ -1007,7 +1022,11 @@ pub fn validate_user_buffer<A: PhysTableAccess>(
         if (e4 & PTE_USER) == 0 || (dirs & PTE_USER) == 0 || (leaf & PTE_USER) == 0 {
             return Err(UserBufferError::NotUserAccessible);
         }
-        if write_to_user && (leaf & PTE_WRITABLE) == 0 {
+        if write_to_user
+            && ((e4 & PTE_WRITABLE) == 0
+                || (dirs & PTE_WRITABLE) == 0
+                || (leaf & PTE_WRITABLE) == 0)
+        {
             return Err(UserBufferError::ReadOnlyDestination);
         }
         if page == last_page {
@@ -1026,7 +1045,9 @@ pub fn unmap_user_page<A: PhysTableAccess>(
     vaddr: u64,
     mut invalidate: impl FnMut(u64),
 ) -> Result<u64, PagingError> {
-    if !vaddr.is_multiple_of(PAGE_SIZE) || !user_page_allowed(align_down_4k(vaddr)) {
+    if !vaddr.is_multiple_of(PAGE_SIZE) || !user_page_allowed(vaddr)
+        || (user_pml4_phys & PTE_ADDR_MASK) == (master_pml4_phys & PTE_ADDR_MASK)
+    {
         return Err(PagingError::InvalidUserAddress);
     }
     let (pt_phys, index, leaf, e4, dirs) = user_leaf_entry(access, user_pml4_phys, vaddr)?;
@@ -1096,7 +1117,7 @@ pub fn destroy_user_address_space<A: PhysTableAccess>(
                     if (leaf & PTE_PRESENT) == 0 {
                         continue;
                     }
-                    if (leaf & PTE_USER) == 0 {
+                    if (leaf & PTE_USER) == 0 || (leaf & PTE_GLOBAL) != 0 {
                         return Err(PagingError::UserMappingInvariant);
                     }
                     let vaddr = canonical_vaddr(i4, i3, i2, i1);
@@ -1236,7 +1257,7 @@ pub fn audit_user_pml4<A: PhysTableAccess>(
                         if writable && executable {
                             return Err(UserAddressSpaceAuditError::WritableAndExecutableMapping { virt });
                         }
-                    } else if user {
+                    } else if user || (leaf & PTE_USER) != 0 {
                         return Err(UserAddressSpaceAuditError::UpperHalfUserAccessible { virt });
                     }
                     scratch.mark_frame(leaf & PTE_ADDR_MASK, writable, executable);
