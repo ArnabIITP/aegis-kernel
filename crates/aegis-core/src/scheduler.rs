@@ -1,4 +1,8 @@
-//! Isolated Microkernel Task Scheduler with Driver Fault Containment & Restart.
+//! Microkernel Task-State Table & Round-Robin Selection Model.
+//!
+//! Milestone M1 scope: tracks task domains, states (`Ready`/`Running`/`Faulted`), and
+//! fault-restart bookkeeping in memory. Actual CPU register context switching and
+//! timer-driven preemptive scheduling are implemented in Milestones M2–M3.
 
 use crate::capability::CSpace;
 
@@ -84,7 +88,7 @@ impl Scheduler {
         self.tasks.iter_mut().flatten().find(|t| t.tid == tid)
     }
 
-    /// Select the next Ready task in deterministic round-robin order.
+    /// Select the next Ready task in deterministic round-robin order (state tracking only in M1).
     pub fn schedule_next(&mut self) -> Option<u16> {
         for _ in 0..MAX_TASKS {
             let idx = self.cursor;
@@ -102,14 +106,14 @@ impl Scheduler {
         None
     }
 
-    /// Isolate a fault inside a single task without affecting other tasks or the kernel.
+    /// Transition a task to Faulted without altering sibling task states.
     pub fn fault_task(&mut self, tid: u16) -> Result<(), SchedError> {
         let task = self.get_mut(tid).ok_or(SchedError::TaskNotFound)?;
         task.state = TaskState::Faulted;
         Ok(())
     }
 
-    /// Supervisor recovery: cleanly resets a faulted driver/service domain with a fresh CSpace.
+    /// Reset a faulted task's CSpace and transition it back to Ready.
     pub fn restart_faulted_task(&mut self, tid: u16) -> Result<u32, SchedError> {
         let task = self.get_mut(tid).ok_or(SchedError::TaskNotFound)?;
         if task.state != TaskState::Faulted {
