@@ -30,6 +30,7 @@ pub fn copy_from_user(
     dst: &mut [u8],
     user_src: u64,
 ) -> Result<(), Errno> {
+    let _guard = crate::mm::lock_user_vm();
     space
         .validate_buffer(user_src, dst.len(), false)
         .map_err(map_validation_error)?;
@@ -47,6 +48,7 @@ pub fn copy_to_user(
     user_dst: u64,
     src: &[u8],
 ) -> Result<(), Errno> {
+    let _guard = crate::mm::lock_user_vm();
     space
         .validate_buffer(user_dst, src.len(), true)
         .map_err(map_validation_error)?;
@@ -61,12 +63,16 @@ pub fn copy_to_user(
 /// Direct hardware SMAP enforcement probe. The caller must have the supplied page mapped as
 /// USER=1 in the active PML4. This intentionally bypasses STAC and is used only by M2-C tests.
 pub fn smap_direct_read_probe(user_addr: u64) -> u64 {
+    let _guard = crate::mm::lock_user_vm();
     crate::idt::arm_m2c_smap_probe(user_addr);
-    unsafe { aegis_m2c_smap_probe(user_addr) }
+    let result = unsafe { aegis_m2c_smap_probe(user_addr) };
+    crate::idt::disarm_m2c_smap_probe();
+    result
 }
 
 /// Bypass Layer-1 software validation and deliberately invoke the raw assembly path.
 /// Unsafe because invalid pointers can fault; M2-C uses this only to test the assembly #PF fixup.
 pub unsafe fn raw_copy_for_fault_test(dst: *mut u8, src: *const u8, len: usize) -> i64 {
+    let _guard = crate::mm::lock_user_vm();
     __aegis_user_copy(dst, src, len)
 }
