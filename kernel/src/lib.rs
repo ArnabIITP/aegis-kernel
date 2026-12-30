@@ -994,17 +994,20 @@ fn run_m2c_gates(
     // Snapshot after the permanent shared HHDM huge-page split; that split is a master-kernel
     // structure and must not be counted as a per-process leak.
     let free_before_space2 = alloc.free_frames();
-    let mut space2 = match mm::UserAddressSpace::create(alloc, master_pml4) {
-        Ok(space) => space,
-        Err(error) => {
-            kprintln!("[FAIL] M2C-06: second address-space creation failed: {:?}", error);
-            qemu::exit_failure();
-        }
-    };
+    // Allocate P_A before the user root and intermediate page tables so it is the
+    // lowest newly allocated frame. Teardown then frees P_A first, allowing the
+    // deterministic lowest-free allocator to prove P_B == P_A exactly.
     let p_a = match alloc.allocate_user_frame() {
         Ok(frame) => frame,
         Err(error) => {
             kprintln!("[FAIL] M2C-06: dirty user-frame allocation failed: {:?}", error);
+            qemu::exit_failure();
+        }
+    };
+    let mut space2 = match mm::UserAddressSpace::create(alloc, master_pml4) {
+        Ok(space) => space,
+        Err(error) => {
+            kprintln!("[FAIL] M2C-06: second address-space creation failed: {:?}", error);
             qemu::exit_failure();
         }
     };
