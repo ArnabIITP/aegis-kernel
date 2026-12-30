@@ -52,6 +52,8 @@ static mut KERNEL_SECTIONS: KernelSectionLayout = KernelSectionLayout {
 };
 static mut PROBE_MODULE: Option<BootModule> = None;
 static mut PRE_FAILURES: u32 = 0;
+static mut REGRESSION_SCHED: Scheduler = Scheduler::new();
+static mut REGRESSION_IPC: IpcRouter = IpcRouter::new();
 
 #[inline]
 fn sym_addr(sym: &u8) -> u64 {
