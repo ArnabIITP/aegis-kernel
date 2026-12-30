@@ -197,7 +197,7 @@ pub fn lookup_effective<A: PhysTableAccess>(
         return None;
     }
     if (e3 & PTE_HUGE) != 0 {
-        let phys = (e3 & PTE_ADDR_MASK) + (vaddr & 0x3FFF_FFFF);
+        let phys = (e3 & PTE_1G_ADDR_MASK) + (vaddr & 0x3FFF_FFFF);
         let w = (e4 & e3 & PTE_WRITABLE) != 0;
         let u = (e4 & e3 & PTE_USER) != 0;
         let x = ((e4 | e3) & PTE_NX) == 0;
@@ -208,7 +208,7 @@ pub fn lookup_effective<A: PhysTableAccess>(
         return None;
     }
     if (e2 & PTE_HUGE) != 0 {
-        let phys = (e2 & PTE_ADDR_MASK) + (vaddr & 0x1F_FFFF);
+        let phys = (e2 & PTE_2M_ADDR_MASK) + (vaddr & 0x1F_FFFF);
         let w = (e4 & e3 & e2 & PTE_WRITABLE) != 0;
         let u = (e4 & e3 & e2 & PTE_USER) != 0;
         let x = ((e4 | e3 | e2) & PTE_NX) == 0;
@@ -495,7 +495,7 @@ pub fn audit_master_pml4<A: PhysTableAccess>(
                             virt: canonical_vaddr(i4, i3, i2, 0),
                         });
                     }
-                    scratch.mark_2m(e2 & PTE_ADDR_MASK, w, x);
+                    scratch.mark_2m(e2 & PTE_2M_ADDR_MASK, w, x);
                     audited_2m += 1;
                     continue;
                 }
