@@ -136,7 +136,7 @@ pub unsafe fn hhdm_slice<'a>(phys_start: u64, len: usize) -> Option<&'a [u8]> {
 /// a cross-core lock before enabling additional CPUs.
 static USER_VM_LOCK: AtomicBool = AtomicBool::new(false);
 
-struct UserVmGuard {
+pub(crate) struct UserVmGuard {
     saved_rflags: u64,
 }
 
@@ -161,6 +161,10 @@ impl UserVmGuard {
     }
 }
 
+pub(crate) fn lock_user_vm() -> UserVmGuard {
+    UserVmGuard::acquire()
+}
+
 impl Drop for UserVmGuard {
     fn drop(&mut self) {
         USER_VM_LOCK.store(false, Ordering::Release);
@@ -176,6 +180,7 @@ impl Drop for UserVmGuard {
 pub struct UserAddressSpace {
     root_phys: u64,
     master_phys: u64,
+    destroyed: bool,
 }
 
 impl UserAddressSpace {
@@ -189,6 +194,7 @@ impl UserAddressSpace {
         Ok(Self {
             root_phys,
             master_phys: master_phys & PTE_ADDR_MASK,
+            destroyed: false,
         })
     }
 
@@ -204,16 +210,19 @@ impl UserAddressSpace {
 
     /// Activate this address space. Only kernel-mode test harness code may call this in M2-C.
     pub unsafe fn activate(&self) {
+        assert!(!self.destroyed, "cannot activate a destroyed user address space");
+        let _guard = UserVmGuard::acquire();
         write_cr3(self.root_phys);
     }
 
     /// Return to the shared master page table before destruction.
     pub unsafe fn activate_master(&self) {
+        let _guard = UserVmGuard::acquire();
         write_cr3(self.master_phys);
     }
 
     pub fn is_active(&self) -> bool {
-        (read_cr3() & PTE_ADDR_MASK) == self.root_phys
+        !self.destroyed && (read_cr3() & PTE_ADDR_MASK) == self.root_phys
     }
 
     pub fn map_page(
@@ -224,6 +233,9 @@ impl UserAddressSpace {
         leaf_flags: u64,
     ) -> Result<(), PagingError> {
         let _guard = UserVmGuard::acquire();
+        if self.destroyed {
+            return Err(PagingError::ActiveAddressSpace);
+        }
         let active = read_cr3() & PTE_ADDR_MASK;
         if active != self.master_phys && active != self.root_phys {
             return Err(PagingError::ActiveAddressSpace);
@@ -247,6 +259,9 @@ impl UserAddressSpace {
         vaddr: u64,
     ) -> Result<u64, PagingError> {
         let _guard = UserVmGuard::acquire();
+        if self.destroyed {
+            return Err(PagingError::ActiveAddressSpace);
+        }
         let active = read_cr3() & PTE_ADDR_MASK;
         if active != self.master_phys && active != self.root_phys {
             return Err(PagingError::ActiveAddressSpace);
@@ -268,6 +283,9 @@ impl UserAddressSpace {
         len: usize,
         write_to_user: bool,
     ) -> Result<(), UserBufferError> {
+        if self.destroyed {
+            return Err(UserBufferError::Unmapped);
+        }
         let active = read_cr3() & PTE_ADDR_MASK;
         if active != self.master_phys && active != self.root_phys {
             return Err(UserBufferError::Unmapped);
@@ -281,6 +299,9 @@ impl UserAddressSpace {
         sections: &KernelSectionLayout,
         scratch: &mut AliasAuditScratch,
     ) -> Result<AliasAuditSummary, UserAddressSpaceAuditError> {
+        if self.destroyed {
+            return Err(UserAddressSpaceAuditError::UpperHalfMismatch { pml4_index: 256 });
+        }
         let access = HhdmTableAccess;
         audit_user_pml4(
             &access,
@@ -293,7 +314,10 @@ impl UserAddressSpace {
 
     /// Destroy only after the CPU has returned to MASTER_PML4_PHYS. This method independently
     /// reads CR3; the lower-level pure helper cannot trust a caller-supplied active-root claim.
-    pub fn destroy(self, alloc: &mut PhysFrameAllocator) -> Result<(), PagingError> {
+    pub fn destroy(&mut self, alloc: &mut PhysFrameAllocator) -> Result<(), PagingError> {
+        if self.destroyed {
+            return Err(PagingError::ActiveAddressSpace);
+        }
         let active = read_cr3() & PTE_ADDR_MASK;
         if active != self.master_phys {
             return Err(PagingError::ActiveAddressSpace);
@@ -311,7 +335,9 @@ impl UserAddressSpace {
             self.master_phys,
             active_after_lock,
             invlpg,
-        )
+        )?;
+        self.destroyed = true;
+        Ok(())
     }
 }
 
