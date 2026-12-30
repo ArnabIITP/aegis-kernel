@@ -1,5 +1,8 @@
-; Aegis Kernel — Multiboot2 x86_64 Bootstrap (32-bit Protected Mode -> 64-bit Long Mode)
-; Zero Linux, zero Fedora. Directly invoked by GRUB2 from standalone aegis-kernel.iso.
+; Aegis Kernel — Multiboot2 x86_64 Higher-Half Bootstrap (M2-A, M2_SPEC v0.2.2)
+; Runs in 32-bit mode at physical 0x0010_0000, builds temporary bootstrap tables
+; mapping PML4[0] (low 1 GiB), PML4[256] (HHDM 1 GiB), and PML4[511]/PDPT[510]
+; (KERNEL_VIRT_OFFSET 1 GiB), enters 64-bit Long Mode, transitions to higher-half
+; RIP/RSP/GDTR, and calls Rust kmain(multiboot_magic, multiboot_info_phys).
 
 section .multiboot_header
 align 8
@@ -22,32 +25,63 @@ extern kmain
 
 _start:
     cli
-    mov esp, stack_top
-    ; Preserve Multiboot2 magic (eax) and info pointer (ebx)
+    mov esp, low_stack_top
+    ; Preserve Multiboot2 magic (eax) and physical info pointer (ebx)
     mov edi, eax
     mov esi, ebx
 
-    ; Set up 4-level paging: identity-map first 1 GiB using 512 x 2 MiB huge pages
-    mov eax, p3_table
-    or eax, 0b11                                    ; Present + Writable
+    ; Zero the 5 bootstrap page tables (5 * 4096 bytes = 5120 dwords)
+    push edi
+    mov edi, p4_table
+    xor eax, eax
+    mov ecx, 5120
+    cld
+    rep stosd
+    pop edi
+
+    ; PML4[0]   -> p3_low_table  (temporary 1 GiB identity map)
+    mov eax, p3_low_table
+    or eax, 0b11
     mov [p4_table], eax
 
-    mov eax, p2_table
-    or eax, 0b11                                    ; Present + Writable
-    mov [p3_table], eax
+    ; PML4[256] -> p3_hhdm_table (temporary 1 GiB HHDM at 0xFFFF_8000_0000_0000)
+    mov eax, p3_hhdm_table
+    or eax, 0b11
+    mov [p4_table + 256 * 8], eax
 
+    ; PML4[511] -> p3_high_table (higher-half kernel at 0xFFFF_FFFF_8000_0000)
+    mov eax, p3_high_table
+    or eax, 0b11
+    mov [p4_table + 511 * 8], eax
+
+    ; p3_low_table[0]    -> p2_table
+    mov eax, p2_table
+    or eax, 0b11
+    mov [p3_low_table], eax
+
+    ; p3_hhdm_table[0]   -> p2_table
+    mov eax, p2_table
+    or eax, 0b11
+    mov [p3_hhdm_table], eax
+
+    ; p3_high_table[510] -> p2_table (510 * 1 GiB inside PML4[511] == 0xFFFF_FFFF_8000_0000)
+    mov eax, p2_table
+    or eax, 0b11
+    mov [p3_high_table + 510 * 8], eax
+
+    ; Map first 1 GiB via 512 x 2 MiB huge pages (Present | Writable | Huge)
     xor ecx, ecx
 .map_p2_loop:
-    mov eax, 0x200000                               ; 2 MiB per page
+    mov eax, 0x200000
     mul ecx
-    or eax, 0b10000011                              ; Present + Writable + Huge (PS)
+    or eax, 0b10000011
     mov [p2_table + ecx * 8], eax
     mov dword [p2_table + ecx * 8 + 4], 0
     inc ecx
     cmp ecx, 512
     jne .map_p2_loop
 
-    ; Load PML4 into CR3
+    ; Load bootstrap PML4 into CR3
     mov eax, p4_table
     mov cr3, eax
 
@@ -56,7 +90,7 @@ _start:
     or eax, 1 << 5
     mov cr4, eax
 
-    ; Enable Long Mode (LME = bit 8) and No-Execute (NXE = bit 11) in IA32_EFER MSR (0xC0000080)
+    ; Enable Long Mode (LME = bit 8) and No-Execute (NXE = bit 11) in IA32_EFER
     mov ecx, 0xC0000080
     rdmsr
     or eax, (1 << 8) | (1 << 11)
@@ -67,27 +101,83 @@ _start:
     or eax, (1 << 31) | (1 << 16)
     mov cr0, eax
 
-    ; Load 64-bit GDT and far jump to 64-bit code segment (0x08)
-    lgdt [gdt64.pointer]
-    jmp gdt64.code:long_mode_start
+    ; Load temporary low 64-bit GDT and far-jump to 64-bit mode
+    lgdt [gdt64_low.pointer]
+    jmp gdt64_low.code:long_mode_start
 
 bits 64
 long_mode_start:
-    mov ax, gdt64.data
+    mov ax, gdt64_low.data
     mov ds, ax
     mov es, ax
     mov fs, ax
     mov gs, ax
     mov ss, ax
 
-    ; Align 64-bit stack to 16-byte System V ABI boundary
-    mov rsp, stack_top
-    and rsp, -16
-
-    ; Zero-extend preserved 32-bit Multiboot2 args in rdi (magic) and rsi (info ptr)
+    ; Zero-extend preserved 32-bit Multiboot2 args in rdi (magic) and rsi (info phys ptr)
     mov edi, edi
     mov esi, esi
 
+    ; Jump via full 64-bit address into higher-half .text (>= 0xFFFF_FFFF_8010_0000)
+    mov rax, qword higher_half_entry
+    jmp rax
+
+section .boot.rodata
+align 8
+gdt64_low:
+    dq 0
+.code: equ $ - gdt64_low
+    dq (1 << 43) | (1 << 44) | (1 << 47) | (1 << 53) | (1 << 41)
+.data: equ $ - gdt64_low
+    dq (1 << 44) | (1 << 47) | (1 << 41)
+.pointer:
+    dw $ - gdt64_low - 1
+    dq gdt64_low
+
+section .boot.bss
+align 4096
+p4_table:
+    resb 4096
+p3_low_table:
+    resb 4096
+p3_hhdm_table:
+    resb 4096
+p3_high_table:
+    resb 4096
+p2_table:
+    resb 4096
+align 16
+low_stack_bottom:
+    resb 16384
+low_stack_top:
+
+; --- Higher-Half Kernel Entry & Runtime Stack Switch Helper ---
+section .text
+bits 64
+global higher_half_entry
+global switch_stack_and_continue
+
+higher_half_entry:
+    ; Reload GDT with higher-half virtual address so GDTR stays valid after PML4[0] removal
+    lea rax, [rel gdt64_high_ptr]
+    lgdt [rax]
+
+    mov ax, 0x10
+    mov ds, ax
+    mov es, ax
+    mov fs, ax
+    mov gs, ax
+    mov ss, ax
+
+    push 0x08
+    lea rax, [rel .cs_reloaded]
+    push rax
+    retfq
+
+.cs_reloaded:
+    lea rsp, [rel high_boot_stack_top]
+    and rsp, -16
+    xor rbp, rbp
     call kmain
 
 .halt:
@@ -95,27 +185,27 @@ long_mode_start:
     hlt
     jmp .halt
 
+; extern "C" fn switch_stack_and_continue(new_rsp: u64, entry: extern "C" fn() -> !) -> !
+switch_stack_and_continue:
+    mov rsp, rdi
+    and rsp, -16
+    xor rbp, rbp
+    jmp rsi
+
 section .rodata
 align 8
-gdt64:
-    dq 0                                            ; 0x00: Null descriptor
-.code: equ $ - gdt64
-    dq (1 << 43) | (1 << 44) | (1 << 47) | (1 << 53) | (1 << 41) ; 0x08: 64-bit Ring 0 Code
-.data: equ $ - gdt64
-    dq (1 << 44) | (1 << 47) | (1 << 41)            ; 0x10: 64-bit Ring 0 Data
-.pointer:
-    dw $ - gdt64 - 1
-    dq gdt64
+gdt64_high:
+    dq 0                                            ; 0x00: Null
+    dq (1 << 43) | (1 << 44) | (1 << 47) | (1 << 53) | (1 << 41) ; 0x08: Kernel Code 64-bit
+    dq (1 << 44) | (1 << 47) | (1 << 41)            ; 0x10: Kernel Data
+gdt64_high_ptr:
+    dw gdt64_high_ptr - gdt64_high - 1
+    dq gdt64_high
 
 section .bss
-align 4096
-p4_table:
-    resb 4096
-p3_table:
-    resb 4096
-p2_table:
-    resb 4096
 align 16
-stack_bottom:
-    resb 65536
-stack_top:
+global high_boot_stack_bottom
+global high_boot_stack_top
+high_boot_stack_bottom:
+    resb 32768
+high_boot_stack_top:
