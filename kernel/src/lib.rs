@@ -736,7 +736,7 @@ fn run_m2c_gates(
 ) -> u32 {
     let mut failures = 0u32;
 
-    let space1 = match mm::UserAddressSpace::create(alloc, master_pml4) {
+    let mut space1 = match mm::UserAddressSpace::create(alloc, master_pml4) {
         Ok(space) => space,
         Err(error) => {
             kprintln!("[FAIL] M2C-01: create_user_pml4 failed: {:?}", error);
@@ -829,8 +829,10 @@ fn run_m2c_gates(
     let code_permissions_ok = matches!(user_code, Some((p, false, true, true)) if p == code_frame.addr)
         && matches!(hhdm_code, Some((p, false, false, false)) if p == code_frame.addr)
         && matches!(hhdm_neighbor, Some((p, true, false, false)) if p == code_frame.addr + PAGE_SIZE);
-    let mut audit_scratch = unsafe { &mut *core::ptr::addr_of_mut!(AUDIT_SCRATCH) };
-    let user_audit_ok = space1.audit(sections, &mut audit_scratch).is_ok();
+    let user_audit_ok = {
+        let audit_scratch = unsafe { &mut *core::ptr::addr_of_mut!(AUDIT_SCRATCH) };
+        space1.audit(sections, audit_scratch).is_ok()
+    };
     if huge_leaf_was_split && code_permissions_ok && user_audit_ok {
         kprintln!(
             "[PASS] M2C-02: USER RX / RO+NX / RW+NX mappings; 2 MiB HHDM PDE split to 4 KiB PT, target alias RO+NX, neighbors RW+NX; global audit 0 W+X"
@@ -991,7 +993,7 @@ fn run_m2c_gates(
     // Snapshot after the permanent shared HHDM huge-page split; that split is a master-kernel
     // structure and must not be counted as a per-process leak.
     let free_before_space2 = alloc.free_frames();
-    let space2 = match mm::UserAddressSpace::create(alloc, master_pml4) {
+    let mut space2 = match mm::UserAddressSpace::create(alloc, master_pml4) {
         Ok(space) => space,
         Err(error) => {
             kprintln!("[FAIL] M2C-06: second address-space creation failed: {:?}", error);
@@ -1078,13 +1080,13 @@ fn run_m2c_gates(
     }
 
     // Re-run the important M2-A/M2-B architecture invariants after user mappings are gone.
-    let mut final_scratch = unsafe { &mut *core::ptr::addr_of_mut!(AUDIT_SCRATCH) };
+    let final_scratch = unsafe { &mut *core::ptr::addr_of_mut!(AUDIT_SCRATCH) };
     let master_audit_ok = audit_master_pml4(
         table_access,
         master_pml4,
         sections,
         runtime_stack,
-        &mut final_scratch,
+        final_scratch,
     )
     .is_ok();
     let seven_guards_ok = priv_stacks
