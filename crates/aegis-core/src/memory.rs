@@ -1,4 +1,8 @@
-//! Bitmap Physical Frame Allocator (4 KiB frames) with double-free detection and bounds checks.
+//! Bitmap Physical Frame Allocator (4 KiB frames) with bounds, alignment, and double-free checks.
+//!
+//! Milestone M1 scope: tracks physical frame allocation bitmaps in memory.
+//! Actual zeroing/scrubbing of physical RAM contents is performed by the Ring 0
+//! virtual-memory layer in Milestone M2 when mapping and unmapping frames.
 
 pub const FRAME_SIZE: usize = 4096;
 pub const MAX_FRAMES: usize = 1024; // 4 MiB managed kernel pool for M1
