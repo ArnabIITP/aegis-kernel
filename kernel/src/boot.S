@@ -1,11 +1,14 @@
 ; Aegis Kernel — Multiboot2 x86_64 Higher-Half Bootstrap (M2-A, M2_SPEC v0.2.2)
-; Runs in 32-bit mode at physical 0x0010_0000, builds temporary bootstrap tables
-; mapping PML4[0] (low 1 GiB), PML4[256] (HHDM 1 GiB), and PML4[511]/PDPT[510]
-; (KERNEL_VIRT_OFFSET 1 GiB), enters 64-bit Long Mode, transitions to higher-half
-; RIP/RSP/GDTR, and calls Rust kmain(multiboot_magic, multiboot_info_phys).
+;
+; Temporary Bootstrap Exception (Documented):
+;   ELF PHDRS cleanly separate boot_ro (R--), boot_rx (R-X), boot_rw (RW-),
+;   text (R-X), rodata (R--), and data (RW-). However, this bootstrap assembly
+;   still builds temporary writable+executable 2 MiB mappings in p2_table during
+;   the brief 32->64 transition before Rust builds and activates the final master
+;   PML4 (PML4[0..255]==0, 4 KiB cross-alias W^X). Continuous boot-time W^X is
+;   NOT claimed solely from clean ELF program headers.
 
-section .multiboot_header
-align 8
+section .multiboot_header progbits alloc noexec nowrite align=8
 header_start:
     dd 0xe85250d6                                   ; Multiboot2 magic
     dd 0                                            ; Architecture: 0 (x86 protected mode)
@@ -18,7 +21,18 @@ header_start:
     dd 8
 header_end:
 
-section .boot.text
+section .boot.rodata progbits alloc noexec nowrite align=8
+gdt64_low:
+    dq 0
+.code: equ $ - gdt64_low
+    dq (1 << 43) | (1 << 44) | (1 << 47) | (1 << 53) | (1 << 41)
+.data: equ $ - gdt64_low
+    dq (1 << 44) | (1 << 47) | (1 << 41)
+.pointer:
+    dw $ - gdt64_low - 1
+    dq gdt64_low
+
+section .boot.text progbits alloc exec nowrite align=16
 bits 32
 global _start
 extern kmain
@@ -69,7 +83,7 @@ _start:
     or eax, 0b11
     mov [p3_high_table + 510 * 8], eax
 
-    ; Map first 1 GiB via 512 x 2 MiB huge pages (Present | Writable | Huge)
+    ; Map first 1 GiB via 512 x 2 MiB temporary bootstrap pages (Present | Writable | Huge)
     xor ecx, ecx
 .map_p2_loop:
     mov eax, 0x200000
@@ -122,17 +136,9 @@ long_mode_start:
     mov rax, qword higher_half_entry
     jmp rax
 
-section .boot.rodata
-align 8
-gdt64_low:
+section .boot.data progbits alloc noexec write align=8
+boot_data_anchor:
     dq 0
-.code: equ $ - gdt64_low
-    dq (1 << 43) | (1 << 44) | (1 << 47) | (1 << 53) | (1 << 41)
-.data: equ $ - gdt64_low
-    dq (1 << 44) | (1 << 47) | (1 << 41)
-.pointer:
-    dw $ - gdt64_low - 1
-    dq gdt64_low
 
 section .boot.bss nobits alloc noexec write align=4096
 p4_table:
@@ -151,7 +157,7 @@ low_stack_bottom:
 low_stack_top:
 
 ; --- Higher-Half Kernel Entry & Runtime Stack Switch Helper ---
-section .text
+section .text progbits alloc exec nowrite align=16
 bits 64
 global higher_half_entry
 global switch_stack_and_continue
@@ -191,8 +197,7 @@ switch_stack_and_continue:
     xor rbp, rbp
     jmp rsi
 
-section .rodata
-align 8
+section .rodata progbits alloc noexec nowrite align=8
 gdt64_high:
     dq 0                                            ; 0x00: Null
     dq (1 << 43) | (1 << 44) | (1 << 47) | (1 << 53) | (1 << 41) ; 0x08: Kernel Code 64-bit
@@ -201,8 +206,7 @@ gdt64_high_ptr:
     dw gdt64_high_ptr - gdt64_high - 1
     dq gdt64_high
 
-section .bss
-align 16
+section .bss nobits alloc noexec write align=16
 global high_boot_stack_bottom
 global high_boot_stack_top
 high_boot_stack_bottom:
