@@ -1597,6 +1597,16 @@ mod tests {
         let (mut mem, mut alloc, master, _, _) = user_test_fixture();
         let user_a = create_user_pml4(&mut mem, &mut alloc, master).unwrap();
         let user_b = create_user_pml4(&mut mem, &mut alloc, master).unwrap();
+        let kernel_only_frame = alloc.allocate().unwrap();
+        assert_eq!(
+            map_user_page(
+                &mut mem, &mut alloc, master, user_a, USER_MIN_ADDR,
+                kernel_only_frame.addr, PTE_USER | PTE_WRITABLE | PTE_NX, |_| {},
+            ),
+            Err(PagingError::FrameNotUserEligible)
+        );
+        alloc.deallocate(kernel_only_frame.addr).unwrap();
+
         let frame = alloc.allocate_user_frame().unwrap();
         map_user_page(
             &mut mem, &mut alloc, master, user_a, USER_MIN_ADDR,
