@@ -32,7 +32,7 @@ pub fn copy_from_user(
 ) -> Result<(), Errno> {
     let _guard = crate::mm::lock_user_vm();
     space
-        .validate_buffer(user_src, dst.len(), false)
+        .validate_buffer_locked(user_src, dst.len(), false)
         .map_err(map_validation_error)?;
     let result = unsafe { __aegis_user_copy(dst.as_mut_ptr(), user_src as *const u8, dst.len()) };
     if result == 0 {
@@ -50,7 +50,7 @@ pub fn copy_to_user(
 ) -> Result<(), Errno> {
     let _guard = crate::mm::lock_user_vm();
     space
-        .validate_buffer(user_dst, src.len(), true)
+        .validate_buffer_locked(user_dst, src.len(), true)
         .map_err(map_validation_error)?;
     let result = unsafe { __aegis_user_copy(user_dst as *mut u8, src.as_ptr(), src.len()) };
     if result == 0 {
