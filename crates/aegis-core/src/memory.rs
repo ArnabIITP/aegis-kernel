@@ -36,6 +36,7 @@ pub enum MemoryError {
     FrameAlreadyUserMapped,
     FrameNotUserMapped,
     FrameStillUserMapped,
+    FrameNotUserEligible,
 }
 
 /// Half-open physical address interval `[start, end)`.
@@ -191,6 +192,8 @@ pub struct PhysFrameAllocator {
     reserved_bitmap: [u64; MAX_MANAGED_FRAMES / 64],
     /// Global ownership bitset: a physical frame may back at most one user leaf mapping.
     user_mapped_bitmap: [u64; MAX_MANAGED_FRAMES / 64],
+    /// Only explicitly user-data allocations may be installed as USER=1 leaf mappings.
+    user_eligible_bitmap: [u64; MAX_MANAGED_FRAMES / 64],
     total_free_capacity: usize,
     free_count: usize,
 }
@@ -207,6 +210,7 @@ impl PhysFrameAllocator {
             used_bitmap: [!0u64; MAX_MANAGED_FRAMES / 64],
             reserved_bitmap: [!0u64; MAX_MANAGED_FRAMES / 64],
             user_mapped_bitmap: [0u64; MAX_MANAGED_FRAMES / 64],
+            user_eligible_bitmap: [0u64; MAX_MANAGED_FRAMES / 64],
             total_free_capacity: 0,
             free_count: 0,
         }
@@ -217,6 +221,7 @@ impl PhysFrameAllocator {
         self.used_bitmap = [!0u64; MAX_MANAGED_FRAMES / 64];
         self.reserved_bitmap = [!0u64; MAX_MANAGED_FRAMES / 64];
         self.user_mapped_bitmap = [0u64; MAX_MANAGED_FRAMES / 64];
+        self.user_eligible_bitmap = [0u64; MAX_MANAGED_FRAMES / 64];
         self.total_free_capacity = 0;
         self.free_count = 0;
 
@@ -281,6 +286,15 @@ impl PhysFrameAllocator {
         Err(MemoryError::OutOfMemory)
     }
 
+    /// Allocate a frame explicitly designated for user data mappings.
+    /// Generic allocator clients (page tables, kernel stacks, kernel objects) use allocate().
+    pub fn allocate_user_frame(&mut self) -> Result<PhysFrame, MemoryError> {
+        let frame = self.allocate()?;
+        let idx = frame.index;
+        self.user_eligible_bitmap[idx / 64] |= 1u64 << (idx % 64);
+        Ok(frame)
+    }
+
     /// True only for a currently allocated, non-reserved physical frame.
     pub fn is_allocated(&self, addr: u64) -> bool {
         if !addr.is_multiple_of(PAGE_SIZE) || addr >= MAX_MANAGED_PHYS {
@@ -290,6 +304,15 @@ impl PhysFrameAllocator {
         let mask = 1u64 << (idx % 64);
         (self.reserved_bitmap[idx / 64] & mask) == 0
             && (self.used_bitmap[idx / 64] & mask) != 0
+    }
+
+    /// True only for a frame obtained through allocate_user_frame().
+    pub fn is_user_eligible(&self, addr: u64) -> bool {
+        if !addr.is_multiple_of(PAGE_SIZE) || addr >= MAX_MANAGED_PHYS || !self.is_allocated(addr) {
+            return false;
+        }
+        let idx = (addr / PAGE_SIZE) as usize;
+        (self.user_eligible_bitmap[idx / 64] & (1u64 << (idx % 64))) != 0
     }
 
     /// True when this allocated frame is already owned by a user virtual mapping.
@@ -308,6 +331,9 @@ impl PhysFrameAllocator {
         }
         if !self.is_allocated(addr) {
             return Err(MemoryError::FrameNotAllocated);
+        }
+        if !self.is_user_eligible(addr) {
+            return Err(MemoryError::FrameNotUserEligible);
         }
         if self.is_user_mapped(addr) {
             return Err(MemoryError::FrameAlreadyUserMapped);
@@ -355,6 +381,7 @@ impl PhysFrameAllocator {
         if (self.user_mapped_bitmap[word] & mask) != 0 {
             return Err(MemoryError::FrameStillUserMapped);
         }
+        self.user_eligible_bitmap[word] &= !mask;
         self.used_bitmap[word] &= !mask;
         self.free_count += 1;
         Ok(())
@@ -517,7 +544,7 @@ mod tests {
         let mut alloc = PhysFrameAllocator::new_all_reserved();
         alloc.init_from_planner(&p);
 
-        let frame = alloc.allocate().unwrap();
+        let frame = alloc.allocate_user_frame().unwrap();
         assert!(alloc.is_allocated(frame.addr));
         assert!(!alloc.is_user_mapped(frame.addr));
         alloc.claim_user_mapping(frame.addr).unwrap();
@@ -545,7 +572,7 @@ mod tests {
         let mut alloc = PhysFrameAllocator::new_all_reserved();
         alloc.init_from_planner(&p);
 
-        let f_a = alloc.allocate().unwrap();
+        let f_a = alloc.allocate_user_frame().unwrap();
         alloc.deallocate(f_a.addr).unwrap();
         let f_b = alloc.allocate().unwrap();
         assert_eq!(f_a.addr, f_b.addr);
