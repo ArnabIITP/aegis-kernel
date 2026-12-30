@@ -61,7 +61,7 @@ impl BootModule {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BootInfo {
     pub total_size: usize,
     pub mmap_count: usize,
