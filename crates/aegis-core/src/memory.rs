@@ -142,8 +142,7 @@ impl ReservationPlanner {
         let mut next = [PhysRange::empty(); MAX_USABLE_RANGES];
         let mut next_count = 0usize;
 
-        for i in 0..self.count {
-            let cur = self.usable[i];
+        for &cur in self.usable.iter().take(self.count) {
             if cur.is_empty() {
                 continue;
             }
