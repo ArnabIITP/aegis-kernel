@@ -864,7 +864,11 @@ fn downgrade_hhdm_alias<A: PhysTableAccess>(
     let pt_phys = e2 & PTE_ADDR_MASK;
     let index = pt_index(hhdm);
     let old_pte = access.table_entries(pt_phys)[index];
-    if (old_pte & PTE_PRESENT) == 0 || (old_pte & PTE_ADDR_MASK) != phys {
+    if (old_pte & PTE_PRESENT) == 0
+        || (old_pte & PTE_ADDR_MASK) != phys
+        || (old_pte & PTE_WRITABLE) == 0
+        || (old_pte & PTE_NX) == 0
+    {
         return Err(PagingError::InvalidHhdmAlias);
     }
     let new_pte = (old_pte & !(PTE_WRITABLE | PTE_USER)) | PTE_PRESENT | PTE_NX;
