@@ -13,8 +13,7 @@ use aegis_abi::layout::{
     align_down_4k, align_up_4k, HUGE_PAGE_SIZE, KERNEL_STACK_BASE, KERNEL_STACK_SIZE,
     KERNEL_STACK_STRIDE, KERNEL_VIRT_OFFSET, MAX_USER_COPY, PAGE_SIZE, PHYS_MAP_BASE,
     PHYS_MAP_MAX_PHYS, StackAllocation, USER_MAX_ADDR, USER_MIN_ADDR,
-    USER_NULL_GUARD_END, USER_RESERVED_GAP_END, USER_RESERVED_GAP_START, USER_STACK_BOTTOM,
-    USER_STACK_GUARD_BASE, USER_STACK_TOP,
+    USER_RESERVED_GAP_END, USER_RESERVED_GAP_START, USER_STACK_GUARD_BASE,
 };
 
 pub const PTE_PRESENT: u64 = 1 << 0;
@@ -1343,6 +1342,7 @@ pub fn audit_user_pml4<A: PhysTableAccess>(
 mod tests {
     use super::*;
     use crate::memory::ReservationPlanner;
+    use aegis_abi::layout::{USER_NULL_GUARD_END, USER_STACK_BOTTOM};
 
     struct MockPhysMem {
         frames: Vec<[u64; 512]>,
@@ -1581,7 +1581,7 @@ mod tests {
         assert_eq!(validate_user_buffer(&mem, user_root, USER_MIN_ADDR, MAX_USER_COPY + 1, false), Err(UserBufferError::TooLarge));
         assert_eq!(validate_user_buffer(&mem, user_root, u64::MAX, 0, false), Ok(()));
         assert_eq!(validate_user_buffer(&mem, user_root, 0x003F_FFFF, 2, false), Err(UserBufferError::OutsideUserRange));
-        assert_eq!(validate_user_buffer(&mem, user_root, USER_STACK_BOTTOM - PAGE_SIZE, PAGE_SIZE, false), Err(UserBufferError::OutsideUserRange));
+        assert_eq!(validate_user_buffer(&mem, user_root, USER_STACK_BOTTOM - PAGE_SIZE, PAGE_SIZE as usize, false), Err(UserBufferError::OutsideUserRange));
         assert_eq!(validate_user_buffer(&mem, user_root, USER_MAX_ADDR, 2, false), Err(UserBufferError::OutsideUserRange));
     }
 
