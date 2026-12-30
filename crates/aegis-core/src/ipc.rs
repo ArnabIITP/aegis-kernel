@@ -69,6 +69,12 @@ pub struct IpcRouter {
     next_id: u32,
 }
 
+impl Default for IpcRouter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl IpcRouter {
     pub const fn new() -> Self {
         Self {
@@ -155,19 +161,16 @@ mod tests {
         let send_cap = sender_cs.mint(ep_id, ObjectKind::Endpoint, Rights::SEND).unwrap();
         let recv_cap = receiver_cs.mint(ep_id, ObjectKind::Endpoint, Rights::RECV).unwrap();
 
-        // Authorized send + recv
         router.send(&sender_cs, send_cap, 3, b"ping-vfs").unwrap();
         let msg = router.recv(&receiver_cs, recv_cap).unwrap();
         assert_eq!(msg.sender_tid, 3);
         assert_eq!(msg.as_bytes(), b"ping-vfs");
 
-        // Receiver cannot SEND with RECV-only cap
         assert_eq!(
             router.send(&receiver_cs, recv_cap, 2, b"illegal"),
             Err(IpcError::AccessDenied(CapError::InsufficientRights))
         );
 
-        // Revoked sender cap must be rejected
         sender_cs.revoke(send_cap).unwrap();
         assert_eq!(
             router.send(&sender_cs, send_cap, 3, b"after-revoke"),
