@@ -75,7 +75,7 @@ impl FrameAllocator {
             return Err(MemoryError::OutOfRange);
         }
         let offset = addr - self.base_addr;
-        if (offset % (FRAME_SIZE as u64)) != 0 {
+        if !offset.is_multiple_of(FRAME_SIZE as u64) {
             return Err(MemoryError::UnalignedAddress);
         }
         let idx = (offset / (FRAME_SIZE as u64)) as usize;
