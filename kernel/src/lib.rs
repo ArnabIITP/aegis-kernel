@@ -24,6 +24,7 @@ use aegis_core::paging::{
     allocate_kernel_stack_slot, audit_kernel_stack, audit_master_pml4, build_master_kernel_pml4,
     lookup_effective, pml4_index, pdpt_index, pd_index, AliasAuditScratch, KernelSectionLayout,
     PTE_ADDR_MASK, PTE_HUGE, PTE_PRESENT, PTE_USER, PTE_WRITABLE, PTE_NX,
+    PhysTableAccess,
 };
 use aegis_core::scheduler::{Domain, Scheduler, TaskState};
 use core::panic::PanicInfo;
