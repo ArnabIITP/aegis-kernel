@@ -1,5 +1,6 @@
 #![cfg_attr(not(test), no_std)]
 
+pub mod arch_desc;
 pub mod capability;
 pub mod ipc;
 pub mod memory;

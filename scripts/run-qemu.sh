@@ -8,6 +8,7 @@ mkdir -p "$(dirname "$LOG_PATH")"
 
 set +e
 timeout 30 qemu-system-x86_64 \
+    -cpu qemu64,+smep,+smap \
     -m 128M \
     -cdrom "$ISO_PATH" \
     -display none \
@@ -23,6 +24,8 @@ if [[ "$RC" -ne 33 ]]; then
     echo "ERROR: Expected QEMU ISA debug-exit success code 33, got ${RC}" >&2
     exit 1
 fi
+grep -q "SMEP=on SMAP=on FSGSBASE=off" "$LOG_PATH"
 grep -q "=== AEGIS_KERNEL_M2A_PASS ===" "$LOG_PATH"
+grep -q "=== AEGIS_KERNEL_M2B_PASS ===" "$LOG_PATH"
 grep -q "=== AEGIS_KERNEL_QEMU_BOOT_PASS ===" "$LOG_PATH"
-echo "==> Verified live Aegis Kernel M2-A QEMU boot & cross-alias W^X pass!"
+echo "==> Verified live Aegis Kernel M2-A + M2-B QEMU gate pass!"

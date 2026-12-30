@@ -1,5 +1,7 @@
 #![no_std]
 
+pub mod cpu;
+pub mod gdt;
 pub mod idt;
 pub mod mm;
 pub mod qemu;
@@ -8,6 +10,7 @@ pub mod serial;
 use aegis_abi::layout::{
     KERNEL_PHYS_BASE, KERNEL_VIRT_OFFSET, PAGE_SIZE, PHYS_MAP_BASE, StackAllocation,
 };
+use aegis_core::arch_desc::SEL_TSS;
 use aegis_core::capability::{CapError, CapHandle, ObjectKind, Rights};
 use aegis_core::ipc::{IpcError, IpcRouter};
 use aegis_core::memory::{
@@ -17,8 +20,8 @@ use aegis_core::multiboot2::{
     parse_multiboot2, validate_header, BootModule, MMAP_TYPE_AVAILABLE, MULTIBOOT2_MAGIC,
 };
 use aegis_core::paging::{
-    audit_master_pml4, build_master_kernel_pml4, lookup_effective, AliasAuditScratch,
-    KernelSectionLayout, PTE_ADDR_MASK,
+    allocate_kernel_stack_slot, audit_kernel_stack, audit_master_pml4, build_master_kernel_pml4,
+    lookup_effective, AliasAuditScratch, KernelSectionLayout, PTE_ADDR_MASK,
 };
 use aegis_core::scheduler::{Domain, Scheduler, TaskState};
 use core::panic::PanicInfo;
@@ -71,13 +74,12 @@ pub extern "C" fn kmain(multiboot_magic: u64, multiboot_info_phys: u64) -> ! {
     serial::init();
 
     kprintln!("==================================================================");
-    kprintln!(" Aegis Kernel v0.2.0-m2a — Higher-Half Memory & Alias W^X Gate");
-    kprintln!(" Zero Linux | Zero Fedora | M2_SPEC v0.2.2 Stage M2-A");
+    kprintln!(" Aegis Kernel v0.2.1-m2b — Privilege, IST & Exception Hardening");
+    kprintln!(" Zero Linux | Zero Fedora | M2_SPEC v0.2.2 Stage M2-A + M2-B");
     kprintln!("==================================================================");
 
     let mut failures: u32 = 0;
 
-    // 1. Verify Multiboot2 magic
     if multiboot_magic == MULTIBOOT2_MAGIC {
         kprintln!(
             "[PASS] Multiboot2 magic verified ({:#x}), info_phys={:#x}",
@@ -89,10 +91,8 @@ pub extern "C" fn kmain(multiboot_magic: u64, multiboot_info_phys: u64) -> ! {
         failures += 1;
     }
 
-    // 2. Load IDT in higher half before inspecting pre-removal checklist
-    idt::init();
+    idt::init_early();
 
-    // 3. Collect exact 4 KiB-aligned kernel section layout from linker symbols
     let (
         k_phys_start,
         boot_phys_end,
@@ -137,7 +137,6 @@ pub extern "C" fn kmain(multiboot_magic: u64, multiboot_info_phys: u64) -> ! {
         full_kernel_phys: PhysRange::new(k_phys_start, k_phys_end),
     };
 
-    // 4. Pre-removal checklist (M2_SPEC v0.2.2 Section 3.2)
     let cur_rip = mm::read_rip();
     let cur_rsp = mm::read_rsp();
     let gdtr_base = mm::read_gdtr_base();
@@ -167,7 +166,6 @@ pub extern "C" fn kmain(multiboot_magic: u64, multiboot_info_phys: u64) -> ! {
         failures += 1;
     }
 
-    // 5. Parse Multiboot2 info strictly via HHDM (temporary 1 GiB HHDM active)
     let mb2_hdr = unsafe { mm::hhdm_slice(multiboot_info_phys, 8) };
     let total_size = match mb2_hdr.and_then(|h| validate_header(h).ok()) {
         Some(sz) => sz,
@@ -199,7 +197,6 @@ pub extern "C" fn kmain(multiboot_magic: u64, multiboot_info_phys: u64) -> ! {
         }
     };
 
-    // 6. Build physical memory reservations (subtract low 1 MiB, kernel, MB2, modules, non-type-1)
     let mut planner = ReservationPlanner::new();
     for entry in boot_info.mmap_entries() {
         if entry.entry_type == MMAP_TYPE_AVAILABLE {
@@ -239,7 +236,6 @@ pub extern "C" fn kmain(multiboot_magic: u64, multiboot_info_phys: u64) -> ! {
     let alloc = unsafe { &mut *core::ptr::addr_of_mut!(PHYS_ALLOC) };
     alloc.init_from_planner(&planner);
 
-    // Verify reserved areas are genuinely marked reserved in the allocator
     let k_res_ok = alloc.is_reserved(k_phys_start)
         && alloc.is_reserved(0x0)
         && alloc.is_reserved(multiboot_info_phys & !(PAGE_SIZE - 1));
@@ -259,7 +255,6 @@ pub extern "C" fn kmain(multiboot_magic: u64, multiboot_info_phys: u64) -> ! {
         failures += 1;
     }
 
-    // Save first boot module (if loaded by GRUB2) to verify HHDM readability AFTER PML4[0] removal
     unsafe {
         if let Some(m) = boot_info.modules().first() {
             PROBE_MODULE = Some(*m);
@@ -268,8 +263,6 @@ pub extern "C" fn kmain(multiboot_magic: u64, multiboot_info_phys: u64) -> ! {
         PRE_FAILURES = failures;
     }
 
-    // 7. Build final master kernel PML4 (PML4[0..255] == 0, RO+NX HHDM aliases on .boot/.text/.rodata,
-    //    4 KiB W^X kernel image, guard-paged runtime stack in KERNEL_STACK_BASE)
     let mut table_access = mm::HhdmTableAccess;
     let prealloc_pdpts = alloc.free_frames() > 1024;
     let (master_pml4, runtime_stack) = match build_master_kernel_pml4(
@@ -292,28 +285,30 @@ pub extern "C" fn kmain(multiboot_magic: u64, multiboot_info_phys: u64) -> ! {
     }
 
     kprintln!(
-        "[INFO] Switching CR3 -> final master PML4 ({:#x}) & RSP -> guard-paged stack [{:#x}..{:#x}] (guard={:#x})",
+        "[INFO] Switching CR3 -> final master PML4 ({:#x}) & RSP -> Slot 0 boot stack [{:#x}..{:#x}] (guard={:#x})",
         master_pml4,
         runtime_stack.usable_bottom,
         runtime_stack.top,
         runtime_stack.guard_base
     );
 
-    // 8. Activate final master PML4 (removes low identity mapping PML4[0..255]) & switch RSP
     unsafe {
         mm::write_cr3(master_pml4);
-        switch_stack_and_continue(runtime_stack.top, m2a_post_transition_main);
+        switch_stack_and_continue(runtime_stack.top, m2_post_transition_main);
     }
 }
 
-extern "C" fn m2a_post_transition_main() -> ! {
-    let mut failures = unsafe { PRE_FAILURES };
+extern "C" fn m2_post_transition_main() -> ! {
+    let mut m2a_failures = unsafe { PRE_FAILURES };
+    let mut m2b_failures: u32 = 0;
+
     let master_pml4 = unsafe { MASTER_PML4_PHYS };
     let runtime_stack = unsafe { RUNTIME_STACK };
     let sections = unsafe { KERNEL_SECTIONS };
-    let table_access = mm::HhdmTableAccess;
+    let mut table_access = mm::HhdmTableAccess;
+    let alloc = unsafe { &mut *core::ptr::addr_of_mut!(PHYS_ALLOC) };
 
-    // 1. Verify active CR3 matches master PML4 and low identity map PML4[0..255] is removed
+    // === M2-A Regression Gates ===
     let live_cr3 = mm::read_cr3() & PTE_ADDR_MASK;
     let low_zero = lookup_effective(&table_access, live_cr3, 0x0010_0000).is_none();
     if live_cr3 == master_pml4 && low_zero {
@@ -322,27 +317,25 @@ extern "C" fn m2a_post_transition_main() -> ! {
             live_cr3
         );
     } else {
-        kprintln!("[FAIL] CR3/low-half check failed (live={:#x}, expected={:#x}, low_zero={})", live_cr3, master_pml4, low_zero);
-        failures += 1;
+        kprintln!("[FAIL] CR3/low-half check failed");
+        m2a_failures += 1;
     }
 
-    // 2. Verify live RSP lies strictly inside the mapped runtime stack allocation (excluding guard page)
     let live_rsp = mm::read_rsp();
     let guard_unmapped = lookup_effective(&table_access, live_cr3, runtime_stack.guard_base).is_none();
     if runtime_stack.contains_rsp(live_rsp) && !runtime_stack.in_guard_page(live_rsp) && guard_unmapped {
         kprintln!(
-            "[PASS] Active RSP ({:#x}) verified inside mapped stack [{:#x}..{:#x}] (guard {:#x} unmapped)",
+            "[PASS] Active RSP ({:#x}) verified inside Slot 0 stack [{:#x}..{:#x}] (guard {:#x} unmapped)",
             live_rsp,
             runtime_stack.usable_bottom,
             runtime_stack.top,
             runtime_stack.guard_base
         );
     } else {
-        kprintln!("[FAIL] Active stack check failed: RSP={:#x}, guard_unmapped={}", live_rsp, guard_unmapped);
-        failures += 1;
+        kprintln!("[FAIL] Active stack check failed: RSP={:#x}", live_rsp);
+        m2a_failures += 1;
     }
 
-    // 3. Verify GRUB2 Multiboot2 boot module is readable via HHDM after PML4[0] removal
     if let Some(m) = unsafe { PROBE_MODULE } {
         let len = (m.end - m.start) as usize;
         let mod_ok = unsafe { mm::hhdm_slice(m.start, len) }
@@ -355,15 +348,152 @@ extern "C" fn m2a_post_transition_main() -> ! {
                 m.start
             );
         } else {
-            kprintln!("[FAIL] Multiboot2 boot module probe mismatch at phys {:#x}", m.start);
-            failures += 1;
+            kprintln!("[FAIL] Multiboot2 boot module probe mismatch");
+            m2a_failures += 1;
         }
     } else {
-        kprintln!("[FAIL] Expected Multiboot2 M2-A probe module not present");
-        failures += 1;
+        kprintln!("[FAIL] Multiboot2 probe module missing");
+        m2a_failures += 1;
     }
 
-    // 4. Live global physical-frame W^X cross-alias audit on active CR3
+    // === M2-B Step 1: Allocate IST1..IST5 (Slots 1..5) and RSP0 (Slot 6), preserving Slot 0 ===
+    let ist_df = allocate_kernel_stack_slot(&mut table_access, alloc, live_cr3, 1);
+    let ist_nmi = allocate_kernel_stack_slot(&mut table_access, alloc, live_cr3, 2);
+    let ist_mc = allocate_kernel_stack_slot(&mut table_access, alloc, live_cr3, 3);
+    let ist_db = allocate_kernel_stack_slot(&mut table_access, alloc, live_cr3, 4);
+    let ist_gp = allocate_kernel_stack_slot(&mut table_access, alloc, live_cr3, 5);
+    let rsp0_stk = allocate_kernel_stack_slot(&mut table_access, alloc, live_cr3, 6);
+
+    let priv_stacks = match (ist_df, ist_nmi, ist_mc, ist_db, ist_gp, rsp0_stk) {
+        (Ok(s1), Ok(s2), Ok(s3), Ok(s4), Ok(s5), Ok(s6)) => gdt::PrivilegeStacks {
+            boot_slot0: runtime_stack,
+            ist_df: s1,
+            ist_nmi: s2,
+            ist_mc: s3,
+            ist_db: s4,
+            ist_gp: s5,
+            rsp0: s6,
+        },
+        _ => {
+            kprintln!("[FAIL] M2B-01: Failed allocating IST1..IST5 / RSP0 guard-paged stacks");
+            qemu::exit_failure();
+        }
+    };
+
+    let mut all_7_guards_ok = true;
+    for stk in priv_stacks.as_array() {
+        if audit_kernel_stack(&table_access, live_cr3, &stk).is_err() {
+            all_7_guards_ok = false;
+        }
+    }
+
+    // === M2-B Step 2: Runtime GDT + 64-bit TSS (ltr 0x28) + IA32_GS_BASE ===
+    let (gdt_addr, per_cpu_addr) = gdt::init(&priv_stacks);
+
+    // === M2-B Step 3: CPUID leaf-7 check + SMEP/SMAP activation (FSGSBASE=0) ===
+    let feats = cpu::init_security_features();
+
+    // === M2-B Step 4: Install normalized 32-vector IDT with IST1..IST5 ===
+    idt::install_m2b_ist_idt(priv_stacks);
+
+    let tr_live = cpu::read_tr();
+    let gdtr_live = mm::read_gdtr_base();
+    let gs_live = cpu::read_gs_base();
+
+    let m2b01_ok = all_7_guards_ok
+        && tr_live == SEL_TSS
+        && gdtr_live == gdt_addr
+        && gs_live == per_cpu_addr
+        && feats.smep_enabled
+        && feats.smap_enabled
+        && !feats.fsgsbase_enabled;
+
+    if m2b01_ok {
+        kprintln!(
+            "[PASS] M2B-01: CPUID(max={:#x}) SMEP=on SMAP=on FSGSBASE=off TR={:#x} GDTR={:#x} GS_BASE={:#x} (7/7 stack guards unmapped)",
+            feats.max_basic_leaf,
+            tr_live,
+            gdtr_live,
+            gs_live
+        );
+    } else {
+        kprintln!(
+            "[FAIL] M2B-01: guards={} TR={:#x} GDTR={:#x} GS={:#x} feats={:?}",
+            all_7_guards_ok,
+            tr_live,
+            gdtr_live,
+            gs_live,
+            feats
+        );
+        m2b_failures += 1;
+    }
+
+    // === M2-B Proof M2B-02: Normalized #BP (int3) ===
+    idt::trigger_breakpoint();
+    if idt::BREAKPOINT_HITS.load(Ordering::SeqCst) == 1 && idt::BREAKPOINT_OK.load(Ordering::SeqCst)
+    {
+        kprintln!("[PASS] M2B-02: Normalized #BP (int3) verified (vec=3 err=0 did_swapgs=0 16B-aligned)");
+    } else {
+        kprintln!("[FAIL] M2B-02: Normalized #BP check failed");
+        m2b_failures += 1;
+    }
+
+    // === M2-B Proof M2B-03: IST4 Switch + Paranoid GS_BASE via int1 (ICEBP 0xF1) ===
+    unsafe {
+        idt::aegis_m2b_trigger_int1_normal();
+    }
+    let post_iretq_gs = unsafe { idt::aegis_m2b_probe_paranoid_gs_int1() };
+    let gs_restored_to_kernel = cpu::read_gs_base() == per_cpu_addr;
+    if idt::DB_NORMAL_OK.load(Ordering::SeqCst)
+        && idt::DB_PARANOID_OK.load(Ordering::SeqCst)
+        && post_iretq_gs == 0
+        && gs_restored_to_kernel
+    {
+        kprintln!(
+            "[PASS] M2B-03: IST4 #DB (int1/ICEBP) verified both normal (did_swapgs=0) & paranoid Ring 0 user-GS window (did_swapgs=1, post-iretq GS=0, kernel GS restored)"
+        );
+    } else {
+        kprintln!(
+            "[FAIL] M2B-03: db_norm={} db_par={} post_iretq_gs={:#x} kern_gs_ok={}",
+            idt::DB_NORMAL_OK.load(Ordering::SeqCst),
+            idt::DB_PARANOID_OK.load(Ordering::SeqCst),
+            post_iretq_gs,
+            gs_restored_to_kernel
+        );
+        m2b_failures += 1;
+    }
+
+    // === M2-B Proof M2B-04: Hardware #GP on IST5 ===
+    let gp_recovered = unsafe { idt::aegis_m2b_probe_gp() };
+    if gp_recovered == 1 && idt::GP_PROBE_OK.load(Ordering::SeqCst) {
+        kprintln!("[PASS] M2B-04: Hardware #GP (non-canonical read) trapped on IST5, verified & recovered cleanly");
+    } else {
+        kprintln!(
+            "[FAIL] M2B-04: gp_recovered={} flag={}",
+            gp_recovered,
+            idt::GP_PROBE_OK.load(Ordering::SeqCst)
+        );
+        m2b_failures += 1;
+    }
+
+    // === M2-B Proof M2B-05: Hardware #PF While AC==1 + Saved RFLAGS.AC Clear ===
+    let pf_ac_recovered = unsafe { idt::aegis_m2b_probe_pf_ac() };
+    let live_ac_after = (cpu::read_rflags() & cpu::RFLAGS_AC) == 0;
+    if pf_ac_recovered == 1 && idt::PF_AC_PROBE_OK.load(Ordering::SeqCst) && live_ac_after {
+        kprintln!(
+            "[PASS] M2B-05: Hardware #PF under AC=1 verified stub CLAC (live AC=0 on entry), CR2=0x1000, and saved frame.rflags.AC cleared prior to iretq"
+        );
+    } else {
+        kprintln!(
+            "[FAIL] M2B-05: recovered={} flag={} live_ac_after={}",
+            pf_ac_recovered,
+            idt::PF_AC_PROBE_OK.load(Ordering::SeqCst),
+            live_ac_after
+        );
+        m2b_failures += 1;
+    }
+
+    // === M2-A & M2B-06: Global Cross-Alias W^X Audit (Now Including All 7 Stacks) ===
     let scratch = unsafe { &mut *core::ptr::addr_of_mut!(AUDIT_SCRATCH) };
     match audit_master_pml4(&table_access, live_cr3, &sections, &runtime_stack, scratch) {
         Ok(summary) => {
@@ -377,12 +507,11 @@ extern "C" fn m2a_post_transition_main() -> ! {
         }
         Err(e) => {
             kprintln!("[FAIL] Global cross-alias W^X audit failed: {:?}", e);
-            failures += 1;
+            m2a_failures += 1;
         }
     }
 
-    // 5. Non-elidable volatile frame scrubbing & deterministic reuse test
-    let alloc = unsafe { &mut *core::ptr::addr_of_mut!(PHYS_ALLOC) };
+    // === M2-A Volatile Frame Scrub & Deterministic Reuse ===
     match mm::alloc_zeroed_frame(alloc) {
         Ok(f_a) => {
             let v_a = (PHYS_MAP_BASE + f_a.addr) as *mut u64;
@@ -392,7 +521,6 @@ extern "C" fn m2a_post_transition_main() -> ! {
                     initially_zero = false;
                 }
             }
-            // Dirty all 4,096 bytes with 0xA5 pattern
             for i in 0..512 {
                 unsafe { core::ptr::write_volatile(v_a.add(i), 0xA5A5_A5A5_A5A5_A5A5u64) };
             }
@@ -422,34 +550,17 @@ extern "C" fn m2a_post_transition_main() -> ! {
                     f_a.addr
                 );
             } else {
-                kprintln!(
-                    "[FAIL] Frame scrub test failed (init_zero={} free={} df={} reuse={})",
-                    initially_zero,
-                    free_ok,
-                    double_free_rejected,
-                    reuse_ok
-                );
-                failures += 1;
+                kprintln!("[FAIL] Frame scrub test failed");
+                m2a_failures += 1;
             }
         }
         Err(e) => {
             kprintln!("[FAIL] alloc_zeroed_frame failed: {:?}", e);
-            failures += 1;
+            m2a_failures += 1;
         }
     }
 
-    // 6. M1 regression checks running in higher half with PML4[0] unmapped
-    idt::trigger_breakpoint();
-    idt::trigger_syscall();
-    if idt::BREAKPOINT_HITS.load(Ordering::SeqCst) == 1
-        && idt::SYSCALL_HITS.load(Ordering::SeqCst) == 1
-    {
-        kprintln!("[PASS] Higher-half IDT traps (#BP int3 + int 0x80) verified post-transition");
-    } else {
-        kprintln!("[FAIL] Higher-half IDT traps failed");
-        failures += 1;
-    }
-
+    // === M1 Core Data-Structure Regression ===
     let sched = unsafe { &mut *core::ptr::addr_of_mut!(REGRESSION_SCHED) };
     let ipc = unsafe { &mut *core::ptr::addr_of_mut!(REGRESSION_IPC) };
     let sup_tid = sched.spawn("supervisor", Domain::Supervisor).unwrap();
@@ -471,11 +582,11 @@ extern "C" fn m2a_post_transition_main() -> ! {
         .unwrap();
 
     let m1_ipc_ok = ipc
-        .send(&sched.get(app_tid).unwrap().cspace, app_send, app_tid, b"m2a-ok")
+        .send(&sched.get(app_tid).unwrap().cspace, app_send, app_tid, b"m2b-ok")
         .is_ok()
         && ipc
             .recv(&sched.get(vfs_tid).unwrap().cspace, vfs_recv)
-            .map(|m| m.as_bytes() == b"m2a-ok")
+            .map(|m| m.as_bytes() == b"m2b-ok")
             .unwrap_or(false)
         && sched
             .get_mut(app_tid)
@@ -502,20 +613,25 @@ extern "C" fn m2a_post_transition_main() -> ! {
         && sched.get(sup_tid).is_some();
 
     if m1_ipc_ok && m1_sched_ok {
-        kprintln!("[PASS] M1 core data-structure regression checks passed under final PML4");
+        kprintln!("[PASS] M2B-06: M2-A & M1 regression checks passed under final PML4 + IST IDT");
     } else {
-        kprintln!("[FAIL] M1 regression checks failed (ipc={} sched={})", m1_ipc_ok, m1_sched_ok);
-        failures += 1;
+        kprintln!("[FAIL] M2B-06: M1 regression checks failed");
+        m2b_failures += 1;
     }
 
     kprintln!("==================================================================");
-    if failures == 0 {
+    if m2a_failures == 0 && m2b_failures == 0 {
         kprintln!("=== AEGIS_KERNEL_M2A_PASS ===");
+        kprintln!("=== AEGIS_KERNEL_M2B_PASS ===");
         kprintln!("=== AEGIS_KERNEL_QEMU_BOOT_PASS ===");
         kprintln!("==================================================================");
         qemu::exit_success()
     } else {
-        kprintln!("=== AEGIS_KERNEL_M2A_FAIL (failures={}) ===", failures);
+        kprintln!(
+            "=== AEGIS_KERNEL_M2B_FAIL (m2a_failures={}, m2b_failures={}) ===",
+            m2a_failures,
+            m2b_failures
+        );
         kprintln!("==================================================================");
         qemu::exit_failure()
     }

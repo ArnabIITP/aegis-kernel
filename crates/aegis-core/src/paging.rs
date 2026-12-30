@@ -11,7 +11,8 @@
 use crate::memory::{PhysFrameAllocator, PhysRange, MAX_MANAGED_FRAMES, MAX_MANAGED_PHYS};
 use aegis_abi::layout::{
     align_down_4k, align_up_4k, HUGE_PAGE_SIZE, KERNEL_STACK_BASE, KERNEL_STACK_SIZE,
-    KERNEL_VIRT_OFFSET, PAGE_SIZE, PHYS_MAP_BASE, PHYS_MAP_MAX_PHYS, StackAllocation,
+    KERNEL_STACK_STRIDE, KERNEL_VIRT_OFFSET, PAGE_SIZE, PHYS_MAP_BASE, PHYS_MAP_MAX_PHYS,
+    StackAllocation,
 };
 
 pub const PTE_PRESENT: u64 = 1 << 0;
@@ -297,6 +298,52 @@ pub fn build_master_kernel_pml4<A: PhysTableAccess>(
     }
 
     Ok((pml4_phys, stack))
+}
+
+
+/// Allocate and map an additional guard-paged kernel stack at `KERNEL_STACK_BASE + slot * KERNEL_STACK_STRIDE`.
+/// Slot 0 is the M2-A boot stack (already mapped by `build_master_kernel_pml4`) and MUST NOT be re-allocated.
+pub fn allocate_kernel_stack_slot<A: PhysTableAccess>(
+    access: &mut A,
+    alloc: &mut PhysFrameAllocator,
+    pml4_phys: u64,
+    slot: u64,
+) -> Result<StackAllocation, PagingError> {
+    if slot == 0 {
+        return Err(PagingError::AlreadyMapped);
+    }
+    let guard_base = KERNEL_STACK_BASE + slot * KERNEL_STACK_STRIDE;
+    let stack = StackAllocation::new(guard_base, KERNEL_STACK_SIZE);
+    let mut v = stack.usable_bottom;
+    while v < stack.top {
+        let f = alloc.allocate().map_err(|_| PagingError::OutOfMemory)?;
+        access.zero_frame(f.addr);
+        map_4k(access, alloc, pml4_phys, v, f.addr, PTE_WRITABLE | PTE_NX)?;
+        v += PAGE_SIZE;
+    }
+    Ok(stack)
+}
+
+/// Verify a guard-paged kernel stack has an unmapped 4 KiB guard page and R+W+NX (`USER=0`) usable pages.
+pub fn audit_kernel_stack<A: PhysTableAccess>(
+    access: &A,
+    pml4_phys: u64,
+    stack: &StackAllocation,
+) -> Result<(), AliasAuditError> {
+    if lookup_effective(access, pml4_phys, stack.guard_base).is_some() {
+        return Err(AliasAuditError::StackGuardMapped {
+            virt: stack.guard_base,
+        });
+    }
+    let mut sv = stack.usable_bottom;
+    while sv < stack.top {
+        match lookup_effective(access, pml4_phys, sv) {
+            Some((_, true, false, false)) => {}
+            _ => return Err(AliasAuditError::StackUsableUnmapped { virt: sv }),
+        }
+        sv += PAGE_SIZE;
+    }
+    Ok(())
 }
 
 /// Bitset scratch buffer for zero-allocation `no_std` global physical-frame W^X auditing.
@@ -605,5 +652,45 @@ mod tests {
             audit_master_pml4(&mem, pml4, &sections, &stack, &mut scratch),
             Err(AliasAuditError::WritableAndExecutableAlias { phys: 0x0010_2000 })
         );
+    }
+
+    #[test]
+    fn allocates_ist_and_rsp0_stacks_preserving_slot0_and_all_7_guards() {
+        let mut mem = MockPhysMem::new(2048);
+        let sections = KernelSectionLayout {
+            boot_phys: PhysRange::new(0x0010_0000, 0x0010_2000),
+            text_phys: PhysRange::new(0x0010_2000, 0x0010_6000),
+            rodata_phys: PhysRange::new(0x0010_6000, 0x0010_8000),
+            data_bss_phys: PhysRange::new(0x0010_8000, 0x0010_C000),
+            full_kernel_phys: PhysRange::new(0x0010_0000, 0x0010_C000),
+        };
+        let mut planner = ReservationPlanner::new();
+        planner.add_available(0x0000_0000, 0x0080_0000).unwrap();
+        planner.reserve(0x0000_0000, 0x0010_0000).unwrap();
+        planner
+            .reserve(sections.full_kernel_phys.start, sections.full_kernel_phys.end)
+            .unwrap();
+        let mut alloc = PhysFrameAllocator::new_all_reserved();
+        alloc.init_from_planner(&planner);
+
+        let (pml4, slot0) =
+            build_master_kernel_pml4(&mut mem, &mut alloc, &sections, 0x0080_0000, false).unwrap();
+
+        // Slot 0 must never be re-allocated
+        assert_eq!(
+            allocate_kernel_stack_slot(&mut mem, &mut alloc, pml4, 0),
+            Err(PagingError::AlreadyMapped)
+        );
+
+        let mut stacks = [slot0; 7];
+        for slot in 1..=6u64 {
+            stacks[slot as usize] =
+                allocate_kernel_stack_slot(&mut mem, &mut alloc, pml4, slot).unwrap();
+        }
+        for s in &stacks {
+            assert_eq!(audit_kernel_stack(&mem, pml4, s), Ok(()));
+        }
+        let mut scratch = AliasAuditScratch::new();
+        assert!(audit_master_pml4(&mem, pml4, &sections, &slot0, &mut scratch).is_ok());
     }
 }

@@ -1,10 +1,35 @@
-//! Bare-metal x86_64 Interrupt Descriptor Table (IDT) with live breakpoint (#BP) and syscall (int 0x80) handlers.
+//! Normalized 32-Vector x86_64 IDT with Dedicated IST1..IST5 & M2-B Verification Hooks.
 
-use core::arch::{asm, naked_asm};
-use core::sync::atomic::{AtomicU64, Ordering};
+use crate::cpu::{read_cr2, read_gs_base, read_rflags, RFLAGS_AC};
+use crate::gdt::{PrivilegeStacks, AEGIS_PER_CPU_ADDR};
+use aegis_core::arch_desc::{
+    ExceptionFrame, IST_DB, IST_DF, IST_GP, IST_MC, IST_NMI, SEL_KERNEL_CODE,
+};
+use core::arch::asm;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+extern "C" {
+    static AEGIS_ISR_TABLE: [u64; 32];
+    static aegis_m2b_gp_fault_site: u8;
+    static aegis_m2b_gp_recover: u8;
+    static aegis_m2b_pf_fault_site: u8;
+    static aegis_m2b_pf_recover: u8;
+
+    pub fn aegis_m2b_trigger_int1_normal();
+    pub fn aegis_m2b_probe_paranoid_gs_int1() -> u64;
+    pub fn aegis_m2b_probe_gp() -> u64;
+    pub fn aegis_m2b_probe_pf_ac() -> u64;
+}
 
 pub static BREAKPOINT_HITS: AtomicU64 = AtomicU64::new(0);
-pub static SYSCALL_HITS: AtomicU64 = AtomicU64::new(0);
+pub static BREAKPOINT_OK: AtomicBool = AtomicBool::new(false);
+
+pub static DB_NORMAL_OK: AtomicBool = AtomicBool::new(false);
+pub static DB_PARANOID_OK: AtomicBool = AtomicBool::new(false);
+pub static GP_PROBE_OK: AtomicBool = AtomicBool::new(false);
+pub static PF_AC_PROBE_OK: AtomicBool = AtomicBool::new(false);
+
+static mut REGISTERED_STACKS: Option<PrivilegeStacks> = None;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -31,10 +56,10 @@ impl IdtEntry {
         }
     }
 
-    fn set_handler(&mut self, handler_addr: u64, type_attr: u8) {
+    fn set_handler(&mut self, handler_addr: u64, ist: u8, type_attr: u8) {
         self.offset_low = (handler_addr & 0xFFFF) as u16;
-        self.selector = 0x08; // 64-bit Kernel Code Segment from boot.S GDT
-        self.ist = 0;
+        self.selector = SEL_KERNEL_CODE;
+        self.ist = ist & 0x7;
         self.type_attr = type_attr;
         self.offset_mid = ((handler_addr >> 16) & 0xFFFF) as u16;
         self.offset_high = ((handler_addr >> 32) & 0xFFFF_FFFF) as u32;
@@ -50,95 +75,44 @@ struct IdtDescriptor {
 
 static mut IDT: [IdtEntry; 256] = [IdtEntry::missing(); 256];
 
-#[no_mangle]
-extern "C" fn rust_breakpoint_handler() {
-    BREAKPOINT_HITS.fetch_add(1, Ordering::SeqCst);
-}
-
-#[no_mangle]
-extern "C" fn rust_syscall_handler() {
-    SYSCALL_HITS.fetch_add(1, Ordering::SeqCst);
-}
-
-#[no_mangle]
-extern "C" fn rust_fatal_exception() -> ! {
-    crate::kprintln!("[AEGIS-KERNEL] FATAL CPU EXCEPTION");
-    crate::qemu::exit_failure();
-}
-
-#[unsafe(naked)]
-extern "C" fn isr_breakpoint() {
-    naked_asm!(
-        "push rax",
-        "push rcx",
-        "push rdx",
-        "push rsi",
-        "push rdi",
-        "push r8",
-        "push r9",
-        "push r10",
-        "push r11",
-        "call rust_breakpoint_handler",
-        "pop r11",
-        "pop r10",
-        "pop r9",
-        "pop r8",
-        "pop rdi",
-        "pop rsi",
-        "pop rdx",
-        "pop rcx",
-        "pop rax",
-        "iretq",
-    );
-}
-
-#[unsafe(naked)]
-extern "C" fn isr_syscall() {
-    naked_asm!(
-        "push rax",
-        "push rcx",
-        "push rdx",
-        "push rsi",
-        "push rdi",
-        "push r8",
-        "push r9",
-        "push r10",
-        "push r11",
-        "call rust_syscall_handler",
-        "pop r11",
-        "pop r10",
-        "pop r9",
-        "pop r8",
-        "pop rdi",
-        "pop rsi",
-        "pop rdx",
-        "pop rcx",
-        "pop rax",
-        "iretq",
-    );
-}
-
-#[unsafe(naked)]
-extern "C" fn isr_fatal() {
-    naked_asm!("call rust_fatal_exception");
-}
-
-pub fn init() {
+/// Early higher-half IDT initialization (before IST/TSS allocation in M2-B).
+/// Uses IST=0 until `install_m2b_ist_idt()` activates dedicated IST1..IST5 stacks.
+pub fn init_early() {
     unsafe {
-        // 0x8E = Present | DPL=0 | 64-bit Interrupt Gate
-        // 0xEE = Present | DPL=3 | 64-bit Interrupt Gate (callable from Ring 3 syscall trap)
-        for i in 0..32 {
-            IDT[i].set_handler(isr_fatal as *const () as u64, 0x8E);
+        let idt = &mut *core::ptr::addr_of_mut!(IDT);
+        for (vec, entry) in idt.iter_mut().enumerate().take(32) {
+            entry.set_handler(AEGIS_ISR_TABLE[vec], 0, 0x8E);
         }
-        IDT[3].set_handler(isr_breakpoint as *const () as u64, 0x8E);
-        IDT[0x80].set_handler(isr_syscall as *const () as u64, 0xEE);
-
-        let desc = IdtDescriptor {
-            limit: (core::mem::size_of::<[IdtEntry; 256]>() - 1) as u16,
-            base: core::ptr::addr_of!(IDT) as u64,
-        };
-        asm!("lidt [{}]", in(reg) &desc, options(readonly, nostack, preserves_flags));
+        load_idt();
     }
+}
+
+/// Full M2-B IDT activation wiring IST1..IST5 (#DF, NMI, #MC, #DB, #GP) after `ltr 0x28`.
+pub fn install_m2b_ist_idt(stacks: PrivilegeStacks) {
+    unsafe {
+        REGISTERED_STACKS = Some(stacks);
+        let idt = &mut *core::ptr::addr_of_mut!(IDT);
+        for (vec, entry) in idt.iter_mut().enumerate().take(32) {
+            let ist = match vec {
+                8 => IST_DF,
+                2 => IST_NMI,
+                18 => IST_MC,
+                1 => IST_DB,
+                13 => IST_GP,
+                _ => 0,
+            };
+            entry.set_handler(AEGIS_ISR_TABLE[vec], ist, 0x8E);
+        }
+        load_idt();
+    }
+}
+
+unsafe fn load_idt() {
+    let desc = IdtDescriptor {
+        limit: (core::mem::size_of::<[IdtEntry; 256]>() - 1) as u16,
+        base: core::ptr::addr_of!(IDT) as u64,
+    };
+    asm!("lidt [{}]", in(reg) &desc, options(readonly, nostack, preserves_flags));
 }
 
 pub fn trigger_breakpoint() {
@@ -147,8 +121,117 @@ pub fn trigger_breakpoint() {
     }
 }
 
-pub fn trigger_syscall() {
-    unsafe {
-        asm!("int 0x80", options(nomem, nostack));
+#[no_mangle]
+pub extern "C" fn rust_exception_dispatch(frame: &mut ExceptionFrame, pre_call_rsp: u64) {
+    let frame_addr = (frame as *const ExceptionFrame) as u64;
+    let abi_aligned = pre_call_rsp.is_multiple_of(16);
+    let stacks = unsafe { REGISTERED_STACKS };
+    let expected_gs = unsafe { AEGIS_PER_CPU_ADDR };
+
+    match frame.vector {
+        3 => {
+            // #BP (Breakpoint)
+            BREAKPOINT_HITS.fetch_add(1, Ordering::SeqCst);
+            if abi_aligned
+                && frame.error_code == 0
+                && frame.cs == SEL_KERNEL_CODE as u64
+                && frame.did_swapgs == 0
+            {
+                BREAKPOINT_OK.store(true, Ordering::SeqCst);
+            }
+        }
+        1 => {
+            // #DB (Debug Exception, IST4, Paranoid GS)
+            let on_ist4 = stacks
+                .map(|s| s.ist_db.contains_rsp(frame_addr) && !s.ist_db.in_guard_page(frame_addr))
+                .unwrap_or(false);
+            let gs_ok = expected_gs != 0 && read_gs_base() == expected_gs;
+            let base_ok = abi_aligned && frame.error_code == 0 && on_ist4 && gs_ok;
+            if base_ok && frame.did_swapgs == 1 {
+                DB_PARANOID_OK.store(true, Ordering::SeqCst);
+            } else if base_ok && frame.did_swapgs == 0 {
+                DB_NORMAL_OK.store(true, Ordering::SeqCst);
+            } else {
+                crate::kprintln!(
+                    "[FAIL] #DB invariant failure: aligned={} ist4={} gs_ok={} did_swapgs={} err={}",
+                    abi_aligned,
+                    on_ist4,
+                    gs_ok,
+                    frame.did_swapgs,
+                    frame.error_code
+                );
+                crate::qemu::exit_failure();
+            }
+        }
+        13 => {
+            // #GP (General Protection Fault, IST5, Paranoid GS)
+            let gp_site = core::ptr::addr_of!(aegis_m2b_gp_fault_site) as u64;
+            let gp_rec = core::ptr::addr_of!(aegis_m2b_gp_recover) as u64;
+            let on_ist5 = stacks
+                .map(|s| s.ist_gp.contains_rsp(frame_addr) && !s.ist_gp.in_guard_page(frame_addr))
+                .unwrap_or(false);
+            let gs_ok = expected_gs != 0 && read_gs_base() == expected_gs;
+            if frame.rip == gp_site && abi_aligned && on_ist5 && gs_ok && frame.did_swapgs == 0 {
+                GP_PROBE_OK.store(true, Ordering::SeqCst);
+                frame.rip = gp_rec;
+                return;
+            }
+            crate::kprintln!(
+                "[AEGIS-KERNEL] FATAL #GP vec=13 err={:#x} rip={:#x} cs={:#x} rsp={:#x} on_ist5={}",
+                frame.error_code,
+                frame.rip,
+                frame.cs,
+                frame.rsp,
+                on_ist5
+            );
+            crate::qemu::exit_failure();
+        }
+        14 => {
+            // #PF (Page Fault)
+            let cr2 = read_cr2();
+            let pf_site = core::ptr::addr_of!(aegis_m2b_pf_fault_site) as u64;
+            let pf_rec = core::ptr::addr_of!(aegis_m2b_pf_recover) as u64;
+            if frame.rip == pf_site {
+                let live_ac_clear = (read_rflags() & RFLAGS_AC) == 0;
+                let saved_ac_was_set = (frame.rflags & RFLAGS_AC) != 0;
+                let cr2_ok = cr2 == 0x1000;
+                if abi_aligned && live_ac_clear && saved_ac_was_set && cr2_ok && frame.did_swapgs == 0 {
+                    // M2_SPEC v0.2.2 Section 4.2: clear AC in saved RFLAGS before iretq fixup
+                    frame.rflags &= !RFLAGS_AC;
+                    frame.rip = pf_rec;
+                    PF_AC_PROBE_OK.store(true, Ordering::SeqCst);
+                    return;
+                }
+                crate::kprintln!(
+                    "[FAIL] #PF AC probe invariant failed: aligned={} live_ac_clear={} saved_ac_was_set={} cr2={:#x}",
+                    abi_aligned,
+                    live_ac_clear,
+                    saved_ac_was_set,
+                    cr2
+                );
+                crate::qemu::exit_failure();
+            }
+            crate::kprintln!(
+                "[AEGIS-KERNEL] FATAL #PF cr2={:#x} err={:#x} rip={:#x} cs={:#x} rsp={:#x}",
+                cr2,
+                frame.error_code,
+                frame.rip,
+                frame.cs,
+                frame.rsp
+            );
+            crate::qemu::exit_failure();
+        }
+        _ => {
+            crate::kprintln!(
+                "[AEGIS-KERNEL] FATAL EXCEPTION vec={} err={:#x} rip={:#x} cs={:#x} rflags={:#x} rsp={:#x}",
+                frame.vector,
+                frame.error_code,
+                frame.rip,
+                frame.cs,
+                frame.rflags,
+                frame.rsp
+            );
+            crate::qemu::exit_failure();
+        }
     }
 }
