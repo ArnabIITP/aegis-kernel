@@ -50,7 +50,7 @@ pub struct KernelSectionLayout {
     pub full_kernel_phys: PhysRange,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AliasAuditSummary {
     pub audited_4k_pages: usize,
     pub audited_2m_pages: usize,
