@@ -277,7 +277,19 @@ impl UserAddressSpace {
         )
     }
 
+    /// Public validating query; the critical section prevents a concurrent M2 mapping update.
     pub fn validate_buffer(
+        &self,
+        ptr: u64,
+        len: usize,
+        write_to_user: bool,
+    ) -> Result<(), UserBufferError> {
+        let _guard = UserVmGuard::acquire();
+        self.validate_buffer_locked(ptr, len, write_to_user)
+    }
+
+    /// Caller must already hold lock_user_vm across validation and the subsequent copy.
+    pub(crate) fn validate_buffer_locked(
         &self,
         ptr: u64,
         len: usize,
@@ -299,6 +311,7 @@ impl UserAddressSpace {
         sections: &KernelSectionLayout,
         scratch: &mut AliasAuditScratch,
     ) -> Result<AliasAuditSummary, UserAddressSpaceAuditError> {
+        let _guard = UserVmGuard::acquire();
         if self.destroyed {
             return Err(UserAddressSpaceAuditError::UpperHalfMismatch { pml4_index: 256 });
         }
