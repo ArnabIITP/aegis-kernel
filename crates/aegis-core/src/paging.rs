@@ -1439,4 +1439,230 @@ mod tests {
         let mut scratch = AliasAuditScratch::new();
         assert!(audit_master_pml4(&mem, pml4, &sections, &slot0, &mut scratch).is_ok());
     }
+
+    fn user_test_fixture() -> (MockPhysMem, PhysFrameAllocator, u64, KernelSectionLayout, StackAllocation) {
+        let mut mem = MockPhysMem::new(2048); // 8 MiB mock RAM
+        let sections = KernelSectionLayout {
+            boot_phys: PhysRange::new(0x0010_0000, 0x0010_2000),
+            text_phys: PhysRange::new(0x0010_2000, 0x0010_6000),
+            rodata_phys: PhysRange::new(0x0010_6000, 0x0010_8000),
+            data_bss_phys: PhysRange::new(0x0010_8000, 0x0010_C000),
+            full_kernel_phys: PhysRange::new(0x0010_0000, 0x0010_C000),
+        };
+        let mut planner = ReservationPlanner::new();
+        planner.add_available(0, 0x0080_0000).unwrap();
+        planner.reserve(0, 0x0010_0000).unwrap();
+        planner.reserve(sections.full_kernel_phys.start, sections.full_kernel_phys.end).unwrap();
+        // Keep every frame below 2 MiB unavailable so test-owned frames are first allocated
+        // inside a genuine 2 MiB HHDM huge-page leaf.
+        planner.reserve(0x0010_C000, 0x0020_0000).unwrap();
+        let mut alloc = PhysFrameAllocator::new_all_reserved();
+        alloc.init_from_planner(&planner);
+        let (master, stack) =
+            build_master_kernel_pml4(&mut mem, &mut alloc, &sections, 0x0080_0000, false).unwrap();
+        (mem, alloc, master, sections, stack)
+    }
+
+    fn lookup_raw_leaf<A: PhysTableAccess>(access: &A, root: u64, vaddr: u64) -> u64 {
+        let e4 = access.table_entries(root)[pml4_index(vaddr)];
+        let e3 = access.table_entries(e4 & PTE_ADDR_MASK)[pdpt_index(vaddr)];
+        let e2 = access.table_entries(e3 & PTE_ADDR_MASK)[pd_index(vaddr)];
+        let pt = e2 & PTE_ADDR_MASK;
+        access.table_entries(pt)[pt_index(vaddr)]
+    }
+
+    #[test]
+    fn m2c_create_map_splits_hhdm_and_audits_global_wx() {
+        let (mut mem, mut alloc, master, sections, _) = user_test_fixture();
+        let master_high = *mem.table_entries(master);
+        let user_root = create_user_pml4(&mut mem, &mut alloc, master).unwrap();
+        for i in 0..256 {
+            assert_eq!(mem.table_entries(user_root)[i], 0);
+        }
+        for i in 256..512 {
+            assert_eq!(mem.table_entries(user_root)[i], master_high[i]);
+        }
+
+        let code = alloc.allocate().unwrap();
+        assert_eq!(code.addr, 0x0020_0000);
+        let mut invalidated = Vec::new();
+        map_user_page(
+            &mut mem, &mut alloc, master, user_root,
+            USER_MIN_ADDR, code.addr, PTE_USER,
+            |va| invalidated.push(va),
+        ).unwrap();
+
+        let (user_phys, user_w, user_x, user_u) =
+            lookup_effective(&mem, user_root, USER_MIN_ADDR).unwrap();
+        assert_eq!(user_phys, code.addr);
+        assert!(!user_w && user_x && user_u);
+
+        let (alias_phys, alias_w, alias_x, alias_u) =
+            lookup_effective(&mem, master, PHYS_MAP_BASE + code.addr).unwrap();
+        assert_eq!(alias_phys, code.addr);
+        assert!(!alias_w && !alias_x && !alias_u);
+
+        let (neighbor_phys, neighbor_w, neighbor_x, neighbor_u) =
+            lookup_effective(&mem, master, PHYS_MAP_BASE + code.addr + PAGE_SIZE).unwrap();
+        assert_eq!(neighbor_phys, code.addr + PAGE_SIZE);
+        assert!(neighbor_w && !neighbor_x && !neighbor_u);
+        assert!(invalidated.contains(&(PHYS_MAP_BASE + (code.addr & !(HUGE_PAGE_SIZE - 1)))));
+        assert!(invalidated.contains(&(PHYS_MAP_BASE + code.addr)));
+
+        let mut scratch = AliasAuditScratch::new();
+        audit_user_pml4(&mem, user_root, master, &sections, &mut scratch).unwrap();
+
+        // Corrupt only the shared HHDM alias; the cross-half audit must catch W+X.
+        let hhdm = PHYS_MAP_BASE + code.addr;
+        let e4 = mem.table_entries(master)[pml4_index(hhdm)];
+        let e3 = mem.table_entries(e4 & PTE_ADDR_MASK)[pdpt_index(hhdm)];
+        let e2 = mem.table_entries(e3 & PTE_ADDR_MASK)[pd_index(hhdm)];
+        let pt = e2 & PTE_ADDR_MASK;
+        mem.table_entries_mut(pt)[pt_index(hhdm)] |= PTE_WRITABLE;
+        assert_eq!(
+            audit_user_pml4(&mem, user_root, master, &sections, &mut scratch),
+            Err(UserAddressSpaceAuditError::WritableAndExecutableAlias { phys: code.addr })
+        );
+    }
+
+    #[test]
+    fn m2c_user_buffer_validation_checks_every_page_and_permission() {
+        let (mut mem, mut alloc, master, _, _) = user_test_fixture();
+        let user_root = create_user_pml4(&mut mem, &mut alloc, master).unwrap();
+        let rw = alloc.allocate().unwrap();
+        let ro = alloc.allocate().unwrap();
+        map_user_page(
+            &mut mem, &mut alloc, master, user_root,
+            USER_MIN_ADDR + PAGE_SIZE, rw.addr,
+            PTE_USER | PTE_WRITABLE | PTE_NX, |_| {},
+        ).unwrap();
+        map_user_page(
+            &mut mem, &mut alloc, master, user_root,
+            USER_MIN_ADDR + 3 * PAGE_SIZE, ro.addr,
+            PTE_USER | PTE_NX, |_| {},
+        ).unwrap();
+
+        assert_eq!(validate_user_buffer(&mem, user_root, USER_MIN_ADDR + PAGE_SIZE + 8, 64, false), Ok(()));
+        assert_eq!(validate_user_buffer(&mem, user_root, USER_MIN_ADDR + PAGE_SIZE + 8, 64, true), Ok(()));
+        assert_eq!(validate_user_buffer(&mem, user_root, USER_MIN_ADDR + 3 * PAGE_SIZE, 8, false), Ok(()));
+        assert_eq!(validate_user_buffer(&mem, user_root, USER_MIN_ADDR + 3 * PAGE_SIZE, 8, true), Err(UserBufferError::ReadOnlyDestination));
+        assert_eq!(validate_user_buffer(&mem, user_root, PHYS_MAP_BASE, 8, false), Err(UserBufferError::OutsideUserRange));
+        assert_eq!(validate_user_buffer(&mem, user_root, USER_MIN_ADDR, 8, false), Err(UserBufferError::Unmapped));
+        assert_eq!(validate_user_buffer(&mem, user_root, USER_MIN_ADDR + PAGE_SIZE * 2 - 4, 8, false), Err(UserBufferError::Unmapped));
+        assert_eq!(validate_user_buffer(&mem, user_root, u64::MAX - 3, 8, false), Err(UserBufferError::AddressOverflow));
+        assert_eq!(validate_user_buffer(&mem, user_root, USER_MIN_ADDR, MAX_USER_COPY + 1, false), Err(UserBufferError::TooLarge));
+        assert_eq!(validate_user_buffer(&mem, user_root, u64::MAX, 0, false), Ok(()));
+        assert_eq!(validate_user_buffer(&mem, user_root, 0x003F_FFFF, 2, false), Err(UserBufferError::OutsideUserRange));
+        assert_eq!(validate_user_buffer(&mem, user_root, USER_STACK_BOTTOM - PAGE_SIZE, PAGE_SIZE, false), Err(UserBufferError::OutsideUserRange));
+        assert_eq!(validate_user_buffer(&mem, user_root, USER_MAX_ADDR, 2, false), Err(UserBufferError::OutsideUserRange));
+    }
+
+    #[test]
+    fn m2c_exclusive_user_frame_ownership_prevents_double_mapping() {
+        let (mut mem, mut alloc, master, _, _) = user_test_fixture();
+        let user_a = create_user_pml4(&mut mem, &mut alloc, master).unwrap();
+        let user_b = create_user_pml4(&mut mem, &mut alloc, master).unwrap();
+        let frame = alloc.allocate().unwrap();
+        map_user_page(
+            &mut mem, &mut alloc, master, user_a, USER_MIN_ADDR,
+            frame.addr, PTE_USER | PTE_WRITABLE | PTE_NX, |_| {},
+        ).unwrap();
+        assert_eq!(
+            map_user_page(
+                &mut mem, &mut alloc, master, user_b, USER_MIN_ADDR,
+                frame.addr, PTE_USER | PTE_NX, |_| {},
+            ),
+            Err(PagingError::FrameAlreadyMapped)
+        );
+        assert_eq!(
+            map_user_page(
+                &mut mem, &mut alloc, master, user_a, USER_NULL_GUARD_END - PAGE_SIZE,
+                frame.addr + PAGE_SIZE, PTE_USER | PTE_WRITABLE | PTE_NX, |_| {},
+            ),
+            Err(PagingError::InvalidUserAddress)
+        );
+        assert_eq!(
+            map_user_page(
+                &mut mem, &mut alloc, master, user_a, USER_MIN_ADDR + PAGE_SIZE,
+                frame.addr + PAGE_SIZE, PTE_USER | PTE_WRITABLE, |_| {},
+            ),
+            Err(PagingError::WritableAndExecutableRejected)
+        );
+    }
+
+    #[test]
+    fn m2c_unmap_restores_alias_scrubs_and_reuses_exact_frame() {
+        let (mut mem, mut alloc, master, _, _) = user_test_fixture();
+        let user_root = create_user_pml4(&mut mem, &mut alloc, master).unwrap();
+        let code = alloc.allocate().unwrap();
+        map_user_page(
+            &mut mem, &mut alloc, master, user_root,
+            USER_MIN_ADDR, code.addr, PTE_USER, |_| {},
+        ).unwrap();
+        mem.frames[(code.addr / PAGE_SIZE) as usize].fill(0xA5A5_A5A5_A5A5_A5A5);
+        let mut invalidated = Vec::new();
+        assert_eq!(
+            unmap_user_page(&mut mem, &mut alloc, master, user_root, USER_MIN_ADDR, |va| invalidated.push(va)),
+            Ok(code.addr)
+        );
+        assert!(invalidated.contains(&USER_MIN_ADDR));
+        assert!(invalidated.contains(&(PHYS_MAP_BASE + code.addr)));
+        let (_, writable, executable, user) =
+            lookup_effective(&mem, master, PHYS_MAP_BASE + code.addr).unwrap();
+        assert!(writable && !executable && !user);
+        assert!(mem.frames[(code.addr / PAGE_SIZE) as usize].iter().all(|&word| word == 0));
+        assert!(!alloc.is_user_mapped(code.addr));
+        let reused = alloc.allocate().unwrap();
+        assert_eq!(reused.addr, code.addr);
+    }
+
+    #[test]
+    fn m2c_teardown_requires_master_active_frees_every_private_frame_and_scrubs() {
+        let (mut mem, mut alloc, master, sections, _) = user_test_fixture();
+
+        // Permanently split one general-RAM HHDM 2 MiB leaf, then restore the alias and
+        // return the warm-up frame. This models the shared page-table cost before snapshot.
+        let warm = alloc.allocate().unwrap();
+        downgrade_hhdm_alias(&mut mem, &mut alloc, master, warm.addr, &mut |_| {}).unwrap();
+        restore_hhdm_alias(&mut mem, master, warm.addr, &mut |_| {}).unwrap();
+        alloc.deallocate(warm.addr).unwrap();
+        let baseline_free = alloc.free_frames();
+
+        let code = alloc.allocate().unwrap();
+        assert_eq!(code.addr, warm.addr);
+        mem.frames[(code.addr / PAGE_SIZE) as usize].fill(0xA5A5_A5A5_A5A5_A5A5);
+        let user_root = create_user_pml4(&mut mem, &mut alloc, master).unwrap();
+        let rw = alloc.allocate().unwrap();
+        map_user_page(&mut mem, &mut alloc, master, user_root, USER_MIN_ADDR, code.addr, PTE_USER, |_| {}).unwrap();
+        map_user_page(
+            &mut mem, &mut alloc, master, user_root, USER_MIN_ADDR + PAGE_SIZE,
+            rw.addr, PTE_USER | PTE_WRITABLE | PTE_NX, |_| {},
+        ).unwrap();
+        let mut scratch = AliasAuditScratch::new();
+        audit_user_pml4(&mem, user_root, master, &sections, &mut scratch).unwrap();
+
+        assert_eq!(
+            destroy_user_address_space(&mut mem, &mut alloc, user_root, master, user_root, |_| {}),
+            Err(PagingError::ActiveAddressSpace)
+        );
+        let shared_high = *mem.table_entries(master);
+        let mut invalidated = Vec::new();
+        destroy_user_address_space(
+            &mut mem, &mut alloc, user_root, master, master,
+            |va| invalidated.push(va),
+        ).unwrap();
+        assert_eq!(alloc.free_frames(), baseline_free);
+        assert_eq!(*mem.table_entries(master), shared_high);
+        assert!(invalidated.contains(&USER_MIN_ADDR));
+        assert!(invalidated.contains(&(USER_MIN_ADDR + PAGE_SIZE)));
+        assert!(invalidated.contains(&(PHYS_MAP_BASE + code.addr)));
+        assert!(mem.frames[(code.addr / PAGE_SIZE) as usize].iter().all(|&word| word == 0));
+        assert!(!alloc.is_user_mapped(code.addr));
+
+        // Lowest-frame allocator must hand the exact former user frame back first.
+        let p_b = alloc.allocate().unwrap();
+        assert_eq!(p_b.addr, code.addr);
+        assert!(mem.frames[(p_b.addr / PAGE_SIZE) as usize].iter().all(|&word| word == 0));
+    }
+
 }
