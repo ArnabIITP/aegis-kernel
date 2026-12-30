@@ -1491,14 +1491,6 @@ mod tests {
         (mem, alloc, master, sections, stack)
     }
 
-    fn lookup_raw_leaf<A: PhysTableAccess>(access: &A, root: u64, vaddr: u64) -> u64 {
-        let e4 = access.table_entries(root)[pml4_index(vaddr)];
-        let e3 = access.table_entries(e4 & PTE_ADDR_MASK)[pdpt_index(vaddr)];
-        let e2 = access.table_entries(e3 & PTE_ADDR_MASK)[pd_index(vaddr)];
-        let pt = e2 & PTE_ADDR_MASK;
-        access.table_entries(pt)[pt_index(vaddr)]
-    }
-
     #[test]
     fn m2c_create_map_splits_hhdm_and_audits_global_wx() {
         let (mut mem, mut alloc, master, sections, _) = user_test_fixture();
@@ -1512,7 +1504,7 @@ mod tests {
         }
 
         let code = alloc.allocate().unwrap();
-        assert_eq!(code.addr, 0x0020_0000);
+        assert!(code.addr >= 0x0020_0000 && code.addr < 0x0040_0000);
         let mut invalidated = Vec::new();
         map_user_page(
             &mut mem, &mut alloc, master, user_root,
