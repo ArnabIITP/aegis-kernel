@@ -775,14 +775,14 @@ fn run_m2c_gates(
             qemu::exit_failure();
         }
     };
-    let ro_frame = match mm::alloc_zeroed_frame(alloc) {
+    let ro_frame = match mm::alloc_zeroed_user_frame(alloc) {
         Ok(frame) => frame,
         Err(error) => {
             kprintln!("[FAIL] M2-C rodata-frame allocation failed: {:?}", error);
             qemu::exit_failure();
         }
     };
-    let rw_frame = match mm::alloc_zeroed_frame(alloc) {
+    let rw_frame = match mm::alloc_zeroed_user_frame(alloc) {
         Ok(frame) => frame,
         Err(error) => {
             kprintln!("[FAIL] M2-C data-frame allocation failed: {:?}", error);
