@@ -82,7 +82,7 @@ fn allocate_frame_with_2m_hhdm_alias(
     let mut skipped = 0usize;
     let mut access = mm::HhdmTableAccess;
     loop {
-        let frame = match alloc.allocate() {
+        let frame = match alloc.allocate_user_frame() {
             Ok(frame) => frame,
             Err(error) => {
                 unsafe {
@@ -582,7 +582,7 @@ extern "C" fn m2_post_transition_main() -> ! {
     }
 
     // === M2-A Volatile Frame Scrub & Deterministic Reuse ===
-    match mm::alloc_zeroed_frame(alloc) {
+    match mm::alloc_zeroed_user_frame(alloc) {
         Ok(f_a) => {
             let v_a = (PHYS_MAP_BASE + f_a.addr) as *mut u64;
             let mut initially_zero = true;
@@ -1001,7 +1001,7 @@ fn run_m2c_gates(
             qemu::exit_failure();
         }
     };
-    let p_a = match alloc.allocate() {
+    let p_a = match alloc.allocate_user_frame() {
         Ok(frame) => frame,
         Err(error) => {
             kprintln!("[FAIL] M2C-06: dirty user-frame allocation failed: {:?}", error);
