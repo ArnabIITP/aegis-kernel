@@ -134,8 +134,7 @@ gdt64_low:
     dw $ - gdt64_low - 1
     dq gdt64_low
 
-section .boot.bss
-align 4096
+section .boot.bss nobits alloc noexec write align=4096
 p4_table:
     resb 4096
 p3_low_table:
