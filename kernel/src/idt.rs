@@ -247,6 +247,9 @@ pub extern "C" fn rust_exception_dispatch(frame: &mut ExceptionFrame, pre_call_r
                 {
                     // Must clear the saved AC bit as IRETQ restores it from this frame.
                     frame.rflags &= !RFLAGS_AC;
+                    // Fixup landing pad uses saved RAX as a one-bit SMAP-active marker,
+                    // avoiding any memory access while recovering from the fault.
+                    frame.rax = if smap_enabled() { 1 } else { 0 };
                     frame.rip = copy_fault;
                     USER_COPY_FIXUP_HITS.fetch_add(1, Ordering::SeqCst);
                     return;
