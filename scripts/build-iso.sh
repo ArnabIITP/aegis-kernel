@@ -9,6 +9,7 @@ mkdir -p build/isofiles/boot/grub
 echo "==> [1/4] Assembling Multiboot2 bootstrap & normalized exception stubs..."
 nasm -f elf64 kernel/src/boot.S -o build/boot.o
 nasm -f elf64 kernel/src/exceptions.S -o build/exceptions.o
+nasm -f elf64 kernel/src/usercopy.S -o build/usercopy.o
 
 echo "==> [2/4] Compiling bare-metal Rust no_std microkernel (x86_64-unknown-none, code-model=kernel)..."
 RUSTFLAGS="-C code-model=kernel" cargo build -p aegis-kernel --release --target x86_64-unknown-none
@@ -18,6 +19,7 @@ ld -z max-page-size=0x1000 --fatal-warnings -T kernel/linker.ld \
     -o build/aegis-kernel.elf \
     build/boot.o \
     build/exceptions.o \
+    build/usercopy.o \
     target/x86_64-unknown-none/release/libaegis_kernel.a
 
 if command -v readelf >/dev/null 2>&1; then
