@@ -15,6 +15,7 @@ global __aegis_user_copy_fault
 __aegis_user_copy:
     test rdx, rdx
     jz .success
+    mov rcx, rdx                         ; REP MOVSB consumes RCX, not RDX
 
     cmp qword [rel AEGIS_SMAP_ENABLED], 0
     je .copy
