@@ -61,6 +61,7 @@ pub fn copy_to_user(
 /// Direct hardware SMAP enforcement probe. The caller must have the supplied page mapped as
 /// USER=1 in the active PML4. This intentionally bypasses STAC and is used only by M2-C tests.
 pub fn smap_direct_read_probe(user_addr: u64) -> u64 {
+    crate::idt::arm_m2c_smap_probe(user_addr);
     unsafe { aegis_m2c_smap_probe(user_addr) }
 }
 
