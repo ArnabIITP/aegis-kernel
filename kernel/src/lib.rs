@@ -6,6 +6,7 @@ pub mod idt;
 pub mod mm;
 pub mod qemu;
 pub mod serial;
+pub mod usercopy;
 
 use aegis_abi::layout::{
     KERNEL_PHYS_BASE, KERNEL_VIRT_OFFSET, PAGE_SIZE, PHYS_MAP_BASE, StackAllocation,
