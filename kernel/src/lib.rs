@@ -450,8 +450,8 @@ extern "C" fn m2a_post_transition_main() -> ! {
         failures += 1;
     }
 
-    let mut sched = Scheduler::new();
-    let mut ipc = IpcRouter::new();
+    let sched = unsafe { &mut *core::ptr::addr_of_mut!(REGRESSION_SCHED) };
+    let ipc = unsafe { &mut *core::ptr::addr_of_mut!(REGRESSION_IPC) };
     let sup_tid = sched.spawn("supervisor", Domain::Supervisor).unwrap();
     let drv_tid = sched.spawn("driver-virtio-blk", Domain::DriverDomain).unwrap();
     let vfs_tid = sched.spawn("service-vfs", Domain::UserTask).unwrap();
