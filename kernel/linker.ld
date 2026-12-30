@@ -32,7 +32,7 @@ SECTIONS {
 
     __rodata_start = .;
     .rodata ALIGN(4K) : AT(ADDR(.rodata) - KERNEL_VIRT_OFFSET) {
-        *(.rodata .rodata.*)
+        *(.rodata .rodata.* .data.rel.ro .data.rel.ro.* .got .got.*)
     }
     . = ALIGN(4K);
     __rodata_end = .;
