@@ -1002,6 +1002,8 @@ pub fn map_user_page<A: PhysTableAccess>(
         }
     }
     access.table_entries_mut(pt)[leaf_index] = paddr | PTE_PRESENT | (leaf_flags & !PTE_HUGE);
+    // Flush any stale translation for the newly populated user virtual page.
+    invalidate(vaddr);
     Ok(())
 }
 
