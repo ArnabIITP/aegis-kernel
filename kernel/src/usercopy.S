@@ -14,23 +14,23 @@ global __aegis_user_copy_fault
 
 __aegis_user_copy:
     test rdx, rdx
-    jz .success
+    jz aegis_user_copy_success
     mov rcx, rdx                         ; REP MOVSB consumes RCX, not RDX
 
     cmp qword [rel AEGIS_SMAP_ENABLED], 0
-    je .copy
+    je aegis_user_copy_copy
     stac
 
-.copy:
+aegis_user_copy_copy:
     cld
 __aegis_user_copy_start:
     rep movsb
 __aegis_user_copy_end:
     cmp qword [rel AEGIS_SMAP_ENABLED], 0
-    je .success
+    je aegis_user_copy_success
     clac
 
-.success:
+aegis_user_copy_success:
     xor eax, eax
     ret
 
@@ -39,9 +39,9 @@ __aegis_user_copy_end:
 ; no memory access, defensively clears AC, and returns -EFAULT.
 __aegis_user_copy_fault:
     test rax, rax
-    jz .fault_return
+    jz aegis_user_copy_fault_return
     clac
-.fault_return:
+aegis_user_copy_fault_return:
     mov rax, -14
     ret
 
