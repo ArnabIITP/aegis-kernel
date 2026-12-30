@@ -1,0 +1,6 @@
+[package]
+name = "aegis-abi"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Shared no_std address-space layout constants for Aegis Kernel."
