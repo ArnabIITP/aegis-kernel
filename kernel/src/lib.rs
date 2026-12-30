@@ -9,20 +9,21 @@ pub mod serial;
 pub mod usercopy;
 
 use aegis_abi::layout::{
-    KERNEL_PHYS_BASE, KERNEL_VIRT_OFFSET, PAGE_SIZE, PHYS_MAP_BASE, StackAllocation,
+    KERNEL_PHYS_BASE, KERNEL_VIRT_OFFSET, PAGE_SIZE, PHYS_MAP_BASE, USER_MIN_ADDR, StackAllocation,
 };
 use aegis_core::arch_desc::SEL_TSS;
 use aegis_core::capability::{CapError, CapHandle, ObjectKind, Rights};
 use aegis_core::ipc::{IpcError, IpcRouter};
 use aegis_core::memory::{
-    MemoryError, PhysFrameAllocator, PhysRange, ReservationPlanner,
+    MemoryError, PhysFrame, PhysFrameAllocator, PhysRange, ReservationPlanner,
 };
 use aegis_core::multiboot2::{
     parse_multiboot2, validate_header, BootModule, MMAP_TYPE_AVAILABLE, MULTIBOOT2_MAGIC,
 };
 use aegis_core::paging::{
     allocate_kernel_stack_slot, audit_kernel_stack, audit_master_pml4, build_master_kernel_pml4,
-    lookup_effective, AliasAuditScratch, KernelSectionLayout, PTE_ADDR_MASK,
+    lookup_effective, pml4_index, pdpt_index, pd_index, AliasAuditScratch, KernelSectionLayout,
+    PTE_ADDR_MASK, PTE_HUGE, PTE_PRESENT, PTE_USER, PTE_WRITABLE, PTE_NX,
 };
 use aegis_core::scheduler::{Domain, Scheduler, TaskState};
 use core::panic::PanicInfo;
@@ -58,10 +59,73 @@ static mut PROBE_MODULE: Option<BootModule> = None;
 static mut PRE_FAILURES: u32 = 0;
 static mut REGRESSION_SCHED: Scheduler = Scheduler::new();
 static mut REGRESSION_IPC: IpcRouter = IpcRouter::new();
+static mut M2C_SKIPPED_FRAME_ADDRS: [u64; 512] = [0; 512];
+static mut M2C_COPY_BUFFER: [u8; 4096] = [0; 4096];
+static M2C_COPY_PATTERN: [u8; 4096] = [0xA5; 4096];
+static M2C_LONG_COPY_PATTERN: [u8; 4097] = [0x5A; 4097];
 
 #[inline]
 fn sym_addr(sym: &u8) -> u64 {
     (sym as *const u8) as u64
+}
+
+
+/// Select a test-owned physical frame whose HHDM alias is still a 2 MiB PDE.
+/// Any lower free frames are temporarily held so the deterministic allocator can advance,
+/// then returned after the target is claimed. This makes the live test prove an actual huge
+/// page split even when the linked kernel consumes part of the first 2 MiB physical region.
+fn allocate_frame_with_2m_hhdm_alias(
+    alloc: &mut PhysFrameAllocator,
+    master_pml4: u64,
+) -> Result<PhysFrame, MemoryError> {
+    let mut skipped = 0usize;
+    let mut access = mm::HhdmTableAccess;
+    loop {
+        let frame = match alloc.allocate() {
+            Ok(frame) => frame,
+            Err(error) => {
+                unsafe {
+                    for i in 0..skipped {
+                        let _ = alloc.deallocate(M2C_SKIPPED_FRAME_ADDRS[i]);
+                    }
+                }
+                return Err(error);
+            }
+        };
+        let hhdm = PHYS_MAP_BASE + frame.addr;
+        let e4 = access.table_entries(master_pml4)[pml4_index(hhdm)];
+        let e3 = access.table_entries(e4 & PTE_ADDR_MASK)[pdpt_index(hhdm)];
+        let e2 = if (e3 & PTE_HUGE) == 0 {
+            access.table_entries(e3 & PTE_ADDR_MASK)[pd_index(hhdm)]
+        } else {
+            e3
+        };
+        if frame.addr >= 0x0020_0000 && (e2 & (PTE_PRESENT | PTE_HUGE)) == (PTE_PRESENT | PTE_HUGE) {
+            unsafe {
+                for i in 0..skipped {
+                    alloc.deallocate(M2C_SKIPPED_FRAME_ADDRS[i])?;
+                }
+            }
+            if !mm::scrub_phys_frame(frame.addr) {
+                alloc.deallocate(frame.addr)?;
+                return Err(MemoryError::OutOfRange);
+            }
+            return Ok(frame);
+        }
+        if skipped >= 512 {
+            alloc.deallocate(frame.addr)?;
+            unsafe {
+                for i in 0..skipped {
+                    let _ = alloc.deallocate(M2C_SKIPPED_FRAME_ADDRS[i]);
+                }
+            }
+            return Err(MemoryError::OutOfMemory);
+        }
+        unsafe {
+            M2C_SKIPPED_FRAME_ADDRS[skipped] = frame.addr;
+        }
+        skipped += 1;
+    }
 }
 
 #[panic_handler]
