@@ -438,25 +438,29 @@ extern "C" fn m2_post_transition_main() -> ! {
         m2b_failures += 1;
     }
 
-    // === M2-B Proof M2B-03: IST4 Switch + Paranoid GS_BASE via int1 (ICEBP 0xF1) ===
-    unsafe {
-        idt::aegis_m2b_trigger_int1_normal();
-    }
-    let post_iretq_gs = unsafe { idt::aegis_m2b_probe_paranoid_gs_int1() };
+    // === M2-B Proof M2B-03: IST4 Switch + Paranoid GS_BASE via Hardware RFLAGS.TF Single-Step #DB ===
+    idt::run_m2b_db_tf_normal_probe();
+    let tf_clear_after_normal = (cpu::read_rflags() & cpu::RFLAGS_TF) == 0;
+    let post_iretq_gs = idt::run_m2b_db_tf_paranoid_probe();
+    let tf_clear_after_paranoid = (cpu::read_rflags() & cpu::RFLAGS_TF) == 0;
     let gs_restored_to_kernel = cpu::read_gs_base() == per_cpu_addr;
     if idt::DB_NORMAL_OK.load(Ordering::SeqCst)
         && idt::DB_PARANOID_OK.load(Ordering::SeqCst)
+        && tf_clear_after_normal
+        && tf_clear_after_paranoid
         && post_iretq_gs == 0
         && gs_restored_to_kernel
     {
         kprintln!(
-            "[PASS] M2B-03: IST4 #DB (int1/ICEBP) verified both normal (did_swapgs=0) & paranoid Ring 0 user-GS window (did_swapgs=1, post-iretq GS=0, kernel GS restored)"
+            "[PASS] M2B-03: IST4 hardware RFLAGS.TF single-step #DB verified normal (did_swapgs=0) & paranoid Ring 0 user-GS window (did_swapgs=1, saved TF cleared, post-iretq GS=0, kernel GS restored)"
         );
     } else {
         kprintln!(
-            "[FAIL] M2B-03: db_norm={} db_par={} post_iretq_gs={:#x} kern_gs_ok={}",
+            "[FAIL] M2B-03: db_norm={} db_par={} tf_norm={} tf_par={} post_iretq_gs={:#x} kern_gs_ok={}",
             idt::DB_NORMAL_OK.load(Ordering::SeqCst),
             idt::DB_PARANOID_OK.load(Ordering::SeqCst),
+            tf_clear_after_normal,
+            tf_clear_after_paranoid,
             post_iretq_gs,
             gs_restored_to_kernel
         );

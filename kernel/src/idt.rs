@@ -1,6 +1,6 @@
 //! Normalized 32-Vector x86_64 IDT with Dedicated IST1..IST5 & M2-B Verification Hooks.
 
-use crate::cpu::{read_cr2, read_gs_base, read_rflags, RFLAGS_AC};
+use crate::cpu::{read_cr2, read_gs_base, read_rflags, RFLAGS_AC, RFLAGS_TF};
 use crate::gdt::{PrivilegeStacks, AEGIS_PER_CPU_ADDR};
 use aegis_core::arch_desc::{
     ExceptionFrame, IST_DB, IST_DF, IST_GP, IST_MC, IST_NMI, SEL_KERNEL_CODE,
@@ -15,8 +15,8 @@ extern "C" {
     static aegis_m2b_pf_fault_site: u8;
     static aegis_m2b_pf_recover: u8;
 
-    pub fn aegis_m2b_trigger_int1_normal();
-    pub fn aegis_m2b_probe_paranoid_gs_int1() -> u64;
+    fn aegis_m2b_trigger_db_tf_normal();
+    fn aegis_m2b_probe_paranoid_gs_db_tf() -> u64;
     pub fn aegis_m2b_probe_gp() -> u64;
     pub fn aegis_m2b_probe_pf_ac() -> u64;
 }
@@ -24,8 +24,23 @@ extern "C" {
 pub static BREAKPOINT_HITS: AtomicU64 = AtomicU64::new(0);
 pub static BREAKPOINT_OK: AtomicBool = AtomicBool::new(false);
 
+/// One-shot arming gate for controlled M2B-03 hardware #DB single-step probes:
+/// 0 = disarmed (any #DB is fatal), 1 = armed normal kernel-GS, 2 = armed paranoid user-GS.
+static DB_PROBE_MODE: AtomicU64 = AtomicU64::new(0);
 pub static DB_NORMAL_OK: AtomicBool = AtomicBool::new(false);
 pub static DB_PARANOID_OK: AtomicBool = AtomicBool::new(false);
+
+pub fn run_m2b_db_tf_normal_probe() {
+    DB_PROBE_MODE.store(1, Ordering::SeqCst);
+    unsafe {
+        aegis_m2b_trigger_db_tf_normal();
+    }
+}
+
+pub fn run_m2b_db_tf_paranoid_probe() -> u64 {
+    DB_PROBE_MODE.store(2, Ordering::SeqCst);
+    unsafe { aegis_m2b_probe_paranoid_gs_db_tf() }
+}
 pub static GP_PROBE_OK: AtomicBool = AtomicBool::new(false);
 pub static PF_AC_PROBE_OK: AtomicBool = AtomicBool::new(false);
 
@@ -141,22 +156,37 @@ pub extern "C" fn rust_exception_dispatch(frame: &mut ExceptionFrame, pre_call_r
             }
         }
         1 => {
-            // #DB (Debug Exception, IST4, Paranoid GS)
+            // #DB (Hardware RFLAGS.TF Single-Step Exception, IST4, Paranoid GS)
+            let mode = DB_PROBE_MODE.swap(0, Ordering::SeqCst);
             let on_ist4 = stacks
                 .map(|s| s.ist_db.contains_rsp(frame_addr) && !s.ist_db.in_guard_page(frame_addr))
                 .unwrap_or(false);
             let gs_ok = expected_gs != 0 && read_gs_base() == expected_gs;
-            let base_ok = abi_aligned && frame.error_code == 0 && on_ist4 && gs_ok;
-            if base_ok && frame.did_swapgs == 1 {
-                DB_PARANOID_OK.store(true, Ordering::SeqCst);
-            } else if base_ok && frame.did_swapgs == 0 {
+            let saved_tf_set = (frame.rflags & RFLAGS_TF) != 0;
+            let live_tf_clear = (read_rflags() & RFLAGS_TF) == 0;
+            let base_ok = abi_aligned
+                && frame.error_code == 0
+                && on_ist4
+                && gs_ok
+                && saved_tf_set
+                && live_tf_clear;
+            if mode == 1 && base_ok && frame.did_swapgs == 0 {
+                // Clear saved TF strictly for our armed one-shot probe before iretq
+                frame.rflags &= !RFLAGS_TF;
                 DB_NORMAL_OK.store(true, Ordering::SeqCst);
+            } else if mode == 2 && base_ok && frame.did_swapgs == 1 {
+                // Clear saved TF strictly for our armed one-shot probe before iretq
+                frame.rflags &= !RFLAGS_TF;
+                DB_PARANOID_OK.store(true, Ordering::SeqCst);
             } else {
                 crate::kprintln!(
-                    "[FAIL] #DB invariant failure: aligned={} ist4={} gs_ok={} did_swapgs={} err={}",
+                    "[FAIL] #DB invariant failure: mode={} aligned={} ist4={} gs_ok={} saved_tf={} live_tf_clear={} did_swapgs={} err={}",
+                    mode,
                     abi_aligned,
                     on_ist4,
                     gs_ok,
+                    saved_tf_set,
+                    live_tf_clear,
                     frame.did_swapgs,
                     frame.error_code
                 );

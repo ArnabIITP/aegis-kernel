@@ -189,19 +189,26 @@ AEGIS_ISR_TABLE:
 ; --- Controlled M2-B Hardware Exception Verification Probes ---
 section .text progbits alloc exec nowrite align=16
 
-; Trigger int1 (ICEBP, 0xF1) with normal kernel GS active (expects did_swapgs == 0)
-global aegis_m2b_trigger_int1_normal
-aegis_m2b_trigger_int1_normal:
-    db 0xF1
+; Trigger genuine hardware #DB via RFLAGS.TF single-step trap with normal kernel GS active.
+; Intel SDM: setting TF via popfq delivers #DB after the immediately following instruction (nop).
+global aegis_m2b_trigger_db_tf_normal
+aegis_m2b_trigger_db_tf_normal:
+    pushfq
+    or qword [rsp], (1 << 8)
+    popfq
+    nop
     ret
 
 ; Temporarily swap GS to 0 (simulating Ring 0 SYSCALL/SYSRET transition window with user GS),
-; trigger int1 (0xF1 -> #DB on IST4), read IA32_GS_BASE post-iretq, then restore kernel GS.
-; Returns post-iretq IA32_GS_BASE (must be 0).
-global aegis_m2b_probe_paranoid_gs_int1
-aegis_m2b_probe_paranoid_gs_int1:
+; trigger genuine hardware #DB via RFLAGS.TF single-step trap on IST4, read IA32_GS_BASE
+; post-iretq, then restore kernel GS. Returns post-iretq IA32_GS_BASE (must be 0).
+global aegis_m2b_probe_paranoid_gs_db_tf
+aegis_m2b_probe_paranoid_gs_db_tf:
     swapgs
-    db 0xF1
+    pushfq
+    or qword [rsp], (1 << 8)
+    popfq
+    nop
     mov ecx, 0xC0000101
     rdmsr
     shl rdx, 32

@@ -11,6 +11,7 @@ pub const MSR_IA32_KERNEL_GS_BASE: u32 = 0xC000_0102;
 pub const CR4_FSGSBASE: u64 = 1 << 16;
 pub const CR4_SMEP: u64 = 1 << 20;
 pub const CR4_SMAP: u64 = 1 << 21;
+pub const RFLAGS_TF: u64 = 1 << 8;
 pub const RFLAGS_AC: u64 = 1 << 18;
 
 /// Read by `kernel/src/exceptions.S` to execute `clac` strictly when SMAP is active.
