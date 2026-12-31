@@ -284,8 +284,7 @@ mod tests {
     use crate::elf64::{EM_X86_64, ET_EXEC, PF_R, PF_W, PF_X, PT_LOAD, ELF64_EHDR_SIZE, ELF64_PHDR_SIZE};
     use crate::paging::{
         build_master_kernel_pml4, lookup_effective, map_user_page, unmap_user_page,
-        AliasAuditScratch, KernelSectionLayout, PhysRange, PTE_ADDR_MASK,
-        PhysTableAccess, PTE_PRESENT,
+        AliasAuditScratch, KernelSectionLayout, PhysTableAccess,
     };
     use crate::memory::{PhysRange, ReservationPlanner};
     use aegis_abi::layout::{
@@ -392,7 +391,7 @@ mod tests {
             bytes[off+40..off+48].copy_from_slice(&memsz.to_le_bytes());
             bytes[off+48..off+56].copy_from_slice(&align.to_le_bytes());
         }
-        bytes[0x1000..0x1020].copy_from_slice(b"M2D03-RX-ELF-PROBE-BYTES!");
+        bytes[0x1000..0x1020].copy_from_slice(b"M2D03-RX-ELF-PROBE-32-BYTE!");
         bytes[0x2000] = 0x52;
         bytes[0x3000] = 0x57;
         bytes[0x3010..0x3011].copy_from_slice(&[0xA5]); // initialized prefix; later BSS must be zero
@@ -529,12 +528,12 @@ mod tests {
         let baseline = allocator.free_frames();
         let mut scratch = AliasAuditScratch::new();
         let elf = sample_elf();
-        assert_eq!(
+        assert!(matches!(
             load_elf64_transactional(
                 &mut memory, &mut allocator, master, master, &elf[..63], &sections, &mut scratch, |_| {},
             ),
             Err(ElfLoadError::Elf(ElfError::BufferTooSmall))
-        );
+        ));
         assert_eq!(allocator.free_frames(), baseline);
     }
 }
