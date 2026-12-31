@@ -133,6 +133,7 @@ fn copy_segment_page<A: PhysFrameContentAccess>(
 /// space down on the master root, restoring executable HHDM aliases and scrubbing/freeing
 /// mapped frames and private tables. A just-allocated page that failed before publication is
 /// scrubbed/freed separately before the address-space rollback.
+#[allow(clippy::too_many_arguments)] // explicit memory, address-space, audit, and TLB inputs are architectural state
 pub fn load_elf64_transactional<A: PhysFrameContentAccess>(
     access: &mut A,
     alloc: &mut PhysFrameAllocator,
