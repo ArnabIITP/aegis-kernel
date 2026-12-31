@@ -86,7 +86,7 @@ fn allocate_frame_with_2m_hhdm_alias(
     master_pml4: u64,
 ) -> Result<PhysFrame, MemoryError> {
     let mut skipped = 0usize;
-    let mut access = mm::HhdmTableAccess;
+    let access = mm::HhdmTableAccess;
     loop {
         let frame = match alloc.allocate_user_frame() {
             Ok(frame) => frame,
@@ -713,6 +713,18 @@ extern "C" fn m2_post_transition_main() -> ! {
         kprintln!("[FAIL] M2B-06: M1 regression checks failed");
         m2b_failures += 1;
     }
+
+    let m2c_failures = run_m2c_gates(
+        alloc,
+        live_cr3,
+        &sections,
+        &runtime_stack,
+        &priv_stacks,
+        &mut table_access,
+        m1_ipc_ok && m1_sched_ok,
+        m2a_failures == 0,
+        m2b_failures == 0,
+    );
 
     let user_module = match unsafe { USER_MODULE } {
         Some(module) => module,
