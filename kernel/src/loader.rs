@@ -9,7 +9,7 @@ use aegis_core::loader::{
     LoadedUserImage,
 };
 use aegis_core::memory::PhysFrameAllocator;
-use aegis_core::multiboot2::{BootModule, ModuleLookupError};
+use aegis_core::multiboot2::{BootInfo, BootModule, ModuleLookupError};
 use aegis_core::paging::{AliasAuditScratch, KernelSectionLayout, PagingError, PTE_ADDR_MASK};
 
 use crate::mm::{self, HhdmTableAccess};
@@ -33,13 +33,15 @@ pub struct LoadedModuleImage {
 /// find_unique_module() enforces exact name matching, uniqueness, a non-empty range,
 /// and non-overlap with other modules before any physical slice is formed.
 pub fn load_named_user_module(
-    modules: &[BootModule],
+    boot_info: &BootInfo,
     alloc: &mut PhysFrameAllocator,
     master_pml4_phys: u64,
     sections: &KernelSectionLayout,
     audit_scratch: &mut AliasAuditScratch,
 ) -> Result<LoadedModuleImage, KernelLoaderError> {
-    let module = find_named_user_module(modules)?;
+    let module = boot_info
+        .find_unique_module(b"aegis-user-m2d")
+        .map_err(KernelLoaderError::ModuleLookup)?;
     let image = load_user_module(
         module,
         alloc,
@@ -48,36 +50,6 @@ pub fn load_named_user_module(
         audit_scratch,
     )?;
     Ok(LoadedModuleImage { module, image })
-}
-
-/// Find one M2-D user module from the already parsed Multiboot2 module list.
-pub fn find_named_user_module(modules: &[BootModule]) -> Result<BootModule, KernelLoaderError> {
-    if modules.is_empty() {
-        return Err(KernelLoaderError::ModuleLookup(ModuleLookupError::Empty));
-    }
-    let mut found = None;
-    for (index, module) in modules.iter().enumerate() {
-        if module.cmdline_bytes() == b"aegis-user-m2d" {
-            if found.is_some() {
-                return Err(KernelLoaderError::ModuleLookup(ModuleLookupError::Ambiguous));
-            }
-            found = Some(index);
-        }
-    }
-    let index = found.ok_or(KernelLoaderError::ModuleLookup(ModuleLookupError::NotFound))?;
-    let selected = modules[index];
-    if selected.start >= selected.end {
-        return Err(KernelLoaderError::ModuleLookup(ModuleLookupError::InvalidRange));
-    }
-    for (other_index, other) in modules.iter().enumerate() {
-        if other_index == index || other.start >= other.end {
-            continue;
-        }
-        if selected.start < other.end && other.start < selected.end {
-            return Err(KernelLoaderError::ModuleLookup(ModuleLookupError::OverlappingRange));
-        }
-    }
-    Ok(selected)
 }
 
 /// Load a pre-resolved module. Module command-line identity/uniqueness is established by
