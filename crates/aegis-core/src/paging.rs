@@ -1107,7 +1107,7 @@ pub fn validate_sysret_context<A: PhysTableAccess>(
     if !is_canonical_x86_64(rip) {
         return Err(SysretValidationError::NonCanonicalRip);
     }
-    if rip < USER_MIN_ADDR || rip > USER_MAX_ADDR || !user_page_allowed(align_down_4k(rip)) {
+    if !(USER_MIN_ADDR..=USER_MAX_ADDR).contains(&rip) || !user_page_allowed(align_down_4k(rip)) {
         return Err(SysretValidationError::RipOutOfUserRange);
     }
     match lookup_effective(access, user_pml4_phys, rip) {
@@ -1122,7 +1122,7 @@ pub fn validate_sysret_context<A: PhysTableAccess>(
     if !is_canonical_x86_64(rsp) {
         return Err(SysretValidationError::NonCanonicalRsp);
     }
-    if rsp < USER_MIN_ADDR || rsp > USER_MAX_ADDR {
+    if !(USER_MIN_ADDR..=USER_MAX_ADDR).contains(&rsp) {
         return Err(SysretValidationError::RspOutOfUserRange);
     }
     let stack_probe = if rsp > USER_MIN_ADDR {
@@ -1130,8 +1130,7 @@ pub fn validate_sysret_context<A: PhysTableAccess>(
     } else {
         rsp
     };
-    if stack_probe < USER_MIN_ADDR
-        || stack_probe > USER_MAX_ADDR
+    if !(USER_MIN_ADDR..=USER_MAX_ADDR).contains(&stack_probe)
         || !user_page_allowed(align_down_4k(stack_probe))
     {
         return Err(SysretValidationError::RspOutOfUserRange);

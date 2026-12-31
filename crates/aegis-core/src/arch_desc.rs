@@ -245,7 +245,7 @@ pub enum ExceptionDisposition {
 /// `IA32_STAR` selector encoding (M2_SPEC v0.2.2 Section 5):
 /// - `SYSCALL` (bits 47:32 = 0x0008): CS = 0x08 (`SEL_KERNEL_CODE`), SS = 0x10 (`SEL_KERNEL_DATA`).
 /// - `SYSRETQ` (bits 63:48 = 0x0010): SS = (0x10 + 8) | 3 = 0x1B (`SEL_USER_DATA`),
-///                                    CS = (0x10 + 16) | 3 = 0x23 (`SEL_USER_CODE`).
+///   CS = (0x10 + 16) | 3 = 0x23 (`SEL_USER_CODE`).
 pub const SYSCALL_STAR_VALUE: u64 = (0x0010u64 << 48) | ((SEL_KERNEL_CODE as u64) << 32);
 
 /// `IA32_FMASK` mask cleared atomically on `SYSCALL` entry:
