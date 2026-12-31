@@ -27,7 +27,7 @@ jobs:
         run: cargo clippy -p aegis-abi -p aegis-core --all-targets -- -D warnings
 
   bare-metal-qemu-boot:
-    name: Build Multiboot2 ISO + M2D-02 user ELF; verify M2-A/M2-B/M2-C in QEMU
+    name: Build Multiboot2 ISO + M2D-02 user ELF; verify M2-A/M2-B/M2-C + M2D-03 in QEMU
     needs: core-tests
     runs-on: ubuntu-24.04
     steps:
@@ -44,12 +44,12 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y nasm grub-pc-bin grub-common xorriso mtools qemu-system-x86 binutils
 
-      - name: Build kernel and standalone M2D-02 user ELF; verify ELF and ISO module packaging
+      - name: Build kernel and standalone M2D-02 user ELF; verify ELF and ISO module packaging for M2D-03
         run: |
           chmod +x scripts/build-iso.sh scripts/run-qemu.sh
           ./scripts/build-iso.sh
 
-      - name: Boot ISO in QEMU and verify M2-A/M2-B/M2-C regression gates (M2D-02 is build/package only)
+      - name: Boot ISO in QEMU and verify M2-A/M2-B/M2-C regressions plus M2D-03 Ring 0 load/verify/teardown (no CPL3 entry)
         run: |
           ./scripts/run-qemu.sh build/aegis-kernel.iso build/qemu-serial.log
           echo "### Live Aegis Kernel M2-C QEMU Serial Output" >> "$GITHUB_STEP_SUMMARY"
@@ -57,9 +57,9 @@ jobs:
           cat build/qemu-serial.log >> "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "M2D-02 standalone user ELF build, PHDR/relocation assertions, and ISO module extraction passed. This is packaging evidence only; it does not claim Ring 3 execution." >> "$GITHUB_STEP_SUMMARY"
+          echo "M2D-02 standalone user ELF build, PHDR/relocation assertions, and ISO module extraction passed. M2D-03 live Ring 0 loading, mapping audit, rollback, and teardown passed. This does not claim Ring 3 execution." >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload kernel, standalone user ELF, ISO, inspection reports, checksums, and QEMU log
+      - name: Upload kernel, standalone user ELF, ISO, inspection reports, checksums, and M2D-03 QEMU log
         uses: actions/upload-artifact@v4
         with:
           name: aegis-kernel-m2d02-user-elf-and-iso
