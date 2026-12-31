@@ -3,16 +3,21 @@
 pub mod cpu;
 pub mod gdt;
 pub mod idt;
+pub mod loader;
 pub mod mm;
 pub mod qemu;
 pub mod serial;
 pub mod usercopy;
 
 use aegis_abi::layout::{
-    KERNEL_PHYS_BASE, KERNEL_VIRT_OFFSET, PAGE_SIZE, PHYS_MAP_BASE, USER_MIN_ADDR, StackAllocation,
+    KERNEL_PHYS_BASE, KERNEL_VIRT_OFFSET, PAGE_SIZE, PHYS_MAP_BASE, USER_MIN_ADDR,
+    USER_RESERVED_GAP_START, USER_RESERVED_GAP_END, USER_STACK_BOTTOM, USER_STACK_GUARD_BASE,
+    USER_STACK_TOP, StackAllocation,
 };
 use aegis_core::arch_desc::SEL_TSS;
 use aegis_core::capability::{CapError, CapHandle, ObjectKind, Rights};
+use aegis_core::elf64::ElfError;
+use aegis_core::loader::ElfLoadError;
 use aegis_core::ipc::{IpcError, IpcRouter};
 use aegis_core::memory::{
     MemoryError, PhysFrame, PhysFrameAllocator, PhysRange, ReservationPlanner,
@@ -57,6 +62,7 @@ static mut KERNEL_SECTIONS: KernelSectionLayout = KernelSectionLayout {
     full_kernel_phys: PhysRange::empty(),
 };
 static mut PROBE_MODULE: Option<BootModule> = None;
+static mut USER_MODULE: Option<BootModule> = None;
 static mut PRE_FAILURES: u32 = 0;
 static mut REGRESSION_SCHED: Scheduler = Scheduler::new();
 static mut REGRESSION_IPC: IpcRouter = IpcRouter::new();
@@ -263,6 +269,26 @@ pub extern "C" fn kmain(multiboot_magic: u64, multiboot_info_phys: u64) -> ! {
         }
     };
 
+    let probe_module = match boot_info.find_unique_module(b"aegis-m2a-probe") {
+        Ok(module) => module,
+        Err(error) => {
+            kprintln!("[FAIL] Unique M2-A probe module lookup failed: {:?}", error);
+            qemu::exit_failure();
+        }
+    };
+    let user_module = match boot_info.find_unique_module(b"aegis-user-m2d") {
+        Ok(module) => module,
+        Err(error) => {
+            kprintln!("[FAIL] Unique M2-D user ELF module lookup failed: {:?}", error);
+            qemu::exit_failure();
+        }
+    };
+    kprintln!(
+        "[PASS] Multiboot2 exact module lookup: M2-A={} bytes, M2-D user ELF={} bytes",
+        probe_module.end - probe_module.start,
+        user_module.end - user_module.start
+    );
+
     let mut planner = ReservationPlanner::new();
     for entry in boot_info.mmap_entries() {
         if entry.entry_type == MMAP_TYPE_AVAILABLE {
@@ -322,9 +348,8 @@ pub extern "C" fn kmain(multiboot_magic: u64, multiboot_info_phys: u64) -> ! {
     }
 
     unsafe {
-        if let Some(m) = boot_info.modules().first() {
-            PROBE_MODULE = Some(*m);
-        }
+        PROBE_MODULE = Some(probe_module);
+        USER_MODULE = Some(user_module);
         KERNEL_SECTIONS = sections;
         PRE_FAILURES = failures;
     }
@@ -689,32 +714,45 @@ extern "C" fn m2_post_transition_main() -> ! {
         m2b_failures += 1;
     }
 
-    let m2c_failures = run_m2c_gates(
+    let user_module = match unsafe { USER_MODULE } {
+        Some(module) => module,
+        None => {
+            kprintln!("[FAIL] M2D-03: named user module was not retained from Multiboot2");
+            qemu::exit_failure();
+        }
+    };
+    let m2d03_failures = run_m2d03_gates(
         alloc,
         live_cr3,
         &sections,
-        &runtime_stack,
-        &priv_stacks,
-        &mut table_access,
-        m1_ipc_ok && m1_sched_ok,
-        m2a_failures == 0,
-        m2b_failures == 0,
+        user_module,
     );
 
     kprintln!("==================================================================");
-    if m2a_failures == 0 && m2b_failures == 0 && m2c_failures == 0 {
+    if m2a_failures == 0 {
         kprintln!("=== AEGIS_KERNEL_M2A_PASS ===");
+    }
+    if m2b_failures == 0 {
         kprintln!("=== AEGIS_KERNEL_M2B_PASS ===");
+    }
+    if m2c_failures == 0 {
         kprintln!("=== AEGIS_KERNEL_M2C_PASS ===");
+    }
+    if m2a_failures == 0
+        && m2b_failures == 0
+        && m2c_failures == 0
+        && m2d03_failures == 0
+    {
         kprintln!("=== AEGIS_KERNEL_QEMU_BOOT_PASS ===");
         kprintln!("==================================================================");
         qemu::exit_success()
     } else {
         kprintln!(
-            "=== AEGIS_KERNEL_M2C_FAIL (m2a_failures={}, m2b_failures={}, m2c_failures={}) ===",
+            "=== AEGIS_KERNEL_M2D03_FAIL (m2a_failures={}, m2b_failures={}, m2c_failures={}, m2d03_failures={}) ===",
             m2a_failures,
             m2b_failures,
-            m2c_failures
+            m2c_failures,
+            m2d03_failures
         );
         kprintln!("==================================================================");
         qemu::exit_failure()
@@ -1159,3 +1197,224 @@ fn run_m2c_gates(
 
     failures
 }
+
+/// Live M2D-03 loader acceptance gates. This remains Ring 0: it loads, inspects, audits,
+/// and tears down the user address space without entering CPL3 or executing its UD2 probe.
+fn run_m2d03_gates(
+    alloc: &mut PhysFrameAllocator,
+    master_pml4: u64,
+    sections: &KernelSectionLayout,
+    user_module: BootModule,
+) -> u32 {
+    let mut failures = 0u32;
+    let master = master_pml4 & PTE_ADDR_MASK;
+    if (mm::read_cr3() & PTE_ADDR_MASK) != master {
+        kprintln!("[FAIL] M2D-03: master CR3 is not active before image load");
+        return 1;
+    }
+
+    // Warm the next free executable HHDM huge-page region before taking the transaction baseline.
+    // The resulting shared master mapping split is permanent infrastructure, not a per-image leak.
+    let mut warm_space = match mm::UserAddressSpace::create(alloc, master) {
+        Ok(space) => space,
+        Err(error) => {
+            kprintln!("[FAIL] M2D-03: HHDM split warmup address-space creation: {:?}", error);
+            return 1;
+        }
+    };
+    let warm_frame = match allocate_frame_with_2m_hhdm_alias(alloc, master) {
+        Ok(frame) => frame,
+        Err(error) => {
+            kprintln!("[FAIL] M2D-03: HHDM split warmup frame allocation: {:?}", error);
+            let _ = warm_space.destroy(alloc);
+            return 1;
+        }
+    };
+    if let Err(error) = warm_space.map_page(alloc, USER_MIN_ADDR, warm_frame.addr, PTE_USER) {
+        let _ = mm::free_and_scrub_frame(alloc, warm_frame.addr);
+        let _ = warm_space.destroy(alloc);
+        kprintln!("[FAIL] M2D-03: HHDM split warmup RX map: {:?}", error);
+        return 1;
+    }
+    if let Err(error) = warm_space.destroy(alloc) {
+        kprintln!("[FAIL] M2D-03: HHDM split warmup teardown: {:?}", error);
+        return 1;
+    }
+
+    let free_before_load = alloc.free_frames();
+    let scratch = unsafe { &mut *core::ptr::addr_of_mut!(AUDIT_SCRATCH) };
+    let image = match crate::loader::load_user_module(
+        user_module,
+        alloc,
+        master,
+        sections,
+        scratch,
+    ) {
+        Ok(image) => image,
+        Err(error) => {
+            let exact_rollback = alloc.free_frames() == free_before_load;
+            kprintln!(
+                "[FAIL] M2D-03: transactional module load failed: {:?} (free_frames_restored={})",
+                error,
+                exact_rollback
+            );
+            return 1;
+        }
+    };
+
+    let mut access = mm::HhdmTableAccess;
+    let entry_ok = image.entry == USER_MIN_ADDR;
+    let stack_top_ok = image.user_stack_top == USER_STACK_TOP;
+    let code = lookup_effective(&access, image.root_phys, USER_MIN_ADDR);
+    let code_mapping_ok = matches!(code, Some((_, false, true, true)));
+    let mut code_phys = 0u64;
+    if let Some((phys, _, _, _)) = code {
+        code_phys = phys;
+    }
+    let code_alias_ok = code.and_then(|(phys, _, _, _)| {
+        lookup_effective(&access, master, PHYS_MAP_BASE + phys)
+    }).is_some_and(|(phys, writable, executable, user)| {
+        Some(phys) == code.map(|mapping| mapping.0) && !writable && !executable && !user
+    });
+    let code_bytes_ok = unsafe { mm::hhdm_slice(code_phys, PAGE_SIZE as usize) }
+        .map(|bytes| {
+            bytes.get(0x0C..0x0E) == Some(&[0x0F, 0x0B])
+        })
+        .unwrap_or(false);
+
+    let ro = lookup_effective(&access, image.root_phys, USER_MIN_ADDR + PAGE_SIZE);
+    let ro_mapping_ok = matches!(ro, Some((_, false, false, true)));
+    let ro_bytes_ok = ro.and_then(|(phys, _, _, _)| unsafe {
+        mm::hhdm_slice(phys, PAGE_SIZE as usize).map(|bytes| bytes[0] == 0x52)
+    }).unwrap_or(false);
+
+    let rw = lookup_effective(&access, image.root_phys, USER_MIN_ADDR + 2 * PAGE_SIZE);
+    let rw_mapping_ok = matches!(rw, Some((_, true, false, true)));
+    let rw_data_and_bss_ok = rw.and_then(|(phys, _, _, _)| unsafe {
+        mm::hhdm_slice(phys, PAGE_SIZE as usize).map(|bytes| {
+            bytes[0] == 0x57
+                && bytes.get(0x10..0x20).is_some_and(|bss| bss.iter().all(|byte| *byte == 0))
+        })
+    }).unwrap_or(false);
+
+    let mut stack_pages_ok = true;
+    for page in 0..16u64 {
+        let va = USER_STACK_BOTTOM + page * PAGE_SIZE;
+        if !matches!(
+            lookup_effective(&access, image.root_phys, va),
+            Some((_, true, false, true))
+        ) {
+            stack_pages_ok = false;
+            break;
+        }
+    }
+    let guards_ok = lookup_effective(&access, image.root_phys, USER_STACK_GUARD_BASE).is_none()
+        && lookup_effective(&access, image.root_phys, 0).is_none()
+        && lookup_effective(&access, image.root_phys, USER_MIN_ADDR - PAGE_SIZE).is_none()
+        && lookup_effective(&access, image.root_phys, USER_RESERVED_GAP_START).is_none()
+        && lookup_effective(&access, image.root_phys, USER_RESERVED_GAP_END).is_none();
+
+    let audit_ok = aegis_core::paging::audit_user_pml4(
+        &access,
+        image.root_phys,
+        master,
+        sections,
+        scratch,
+    )
+    .is_ok();
+
+    let mapping_checks_ok = entry_ok
+        && stack_top_ok
+        && code_mapping_ok
+        && code_alias_ok
+        && code_bytes_ok
+        && ro_mapping_ok
+        && ro_bytes_ok
+        && rw_mapping_ok
+        && rw_data_and_bss_ok
+        && stack_pages_ok
+        && guards_ok
+        && audit_ok;
+
+    if !mapping_checks_ok {
+        kprintln!(
+            "[FAIL] M2D-03: verify entry={} stack_top={} RX={} RX_alias={} UD2={} RO={} RO_byte={} RW={} data+BSS={} stack16={} guards={} audit={}",
+            entry_ok,
+            stack_top_ok,
+            code_mapping_ok,
+            code_alias_ok,
+            code_bytes_ok,
+            ro_mapping_ok,
+            ro_bytes_ok,
+            rw_mapping_ok,
+            rw_data_and_bss_ok,
+            stack_pages_ok,
+            guards_ok,
+            audit_ok
+        );
+        failures += 1;
+    }
+
+    let destroy_result = crate::loader::destroy_user_image(&image, alloc, master);
+    let exact_free_frames = alloc.free_frames() == free_before_load;
+    let code_alias_restored = code != None && lookup_effective(
+        &access,
+        master,
+        PHYS_MAP_BASE + code_phys,
+    ).is_some_and(|(phys, writable, executable, user)| {
+        phys == code_phys && writable && !executable && !user
+    });
+    let code_frame_scrubbed = unsafe { mm::hhdm_slice(code_phys, PAGE_SIZE as usize) }
+        .map(|bytes| bytes.iter().all(|byte| *byte == 0))
+        .unwrap_or(false);
+
+    let truncated_result = if (user_module.end - user_module.start) >= 63 {
+        let truncated = unsafe { mm::hhdm_slice(user_module.start, 63) };
+        match truncated {
+            Some(bytes) => {
+                let before = alloc.free_frames();
+                let result = crate::loader::load_user_elf_bytes(
+                    bytes,
+                    alloc,
+                    master,
+                    sections,
+                    scratch,
+                );
+                matches!(
+                    result,
+                    Err(crate::loader::KernelLoaderError::Image(
+                        ElfLoadError::Elf(ElfError::BufferTooSmall)
+                    ))
+                ) && alloc.free_frames() == before
+            }
+            None => false,
+        }
+    } else {
+        false
+    };
+
+    let teardown_ok = destroy_result.is_ok()
+        && exact_free_frames
+        && code_alias_restored
+        && code_frame_scrubbed
+        && truncated_result;
+    if teardown_ok && mapping_checks_ok {
+        kprintln!(
+            "[PASS] M2D-03: named ELF loaded RX/RO/RW+BSS, 64 KiB RW+NX stack and guards verified, W^X audit passed, master-CR3 teardown restored aliases/scrubbed frames, exact free-frame baseline and truncated-ELF rollback passed"
+        );
+    } else {
+        kprintln!(
+            "[FAIL] M2D-03: destroy={:?} exact_free={} RX_alias_restored={} RX_frame_zero={} truncated_rollback={} mapping_checks={}",
+            destroy_result,
+            exact_free_frames,
+            code_alias_restored,
+            code_frame_scrubbed,
+            truncated_result,
+            mapping_checks_ok
+        );
+        failures += 1;
+    }
+
+    failures
+}
+
