@@ -397,21 +397,63 @@ mod tests {
         bytes
     }
 
-    fn prime_hhdm_split(
+    fn prime_hhdm_splits(
         memory: &mut MockPhysMem,
         allocator: &mut PhysFrameAllocator,
         master: u64,
     ) {
-        let user_root = create_user_pml4(memory, allocator, master).unwrap();
-        let frame = allocator.allocate_user_frame().unwrap();
-        memory.zero_frame(frame.addr);
-        map_user_page(
-            memory, allocator, master, user_root, USER_MIN_ADDR, frame.addr, PTE_USER, |_| {},
-        ).unwrap();
-        unmap_user_page(memory, allocator, master, user_root, USER_MIN_ADDR, |_| {}).unwrap();
-        destroy_user_address_space(
-            memory, allocator, user_root, master, master, |_| {},
-        ).unwrap();
+        // The fixture exposes RAM in three 2 MiB regions above the reserved/kernel range.
+        // Warm every corresponding HHDM split before recording any transactional baseline.
+        // The split page tables belong to the shared master map and intentionally survive
+        // every per-process teardown.
+        for (range_start, range_end) in [
+            (0x0020_0000u64, 0x0040_0000u64),
+            (0x0040_0000u64, 0x0060_0000u64),
+            (0x0060_0000u64, 0x0080_0000u64),
+        ] {
+            let user_root = create_user_pml4(memory, allocator, master).unwrap();
+            let mut held = Vec::new();
+            let code_frame = loop {
+                let frame = allocator.allocate_user_frame().unwrap();
+                if frame.addr >= range_start && frame.addr < range_end {
+                    break frame;
+                }
+                held.push(frame.addr);
+            };
+            memory.zero_frame(code_frame.addr);
+            map_user_page(
+                memory,
+                allocator,
+                master,
+                user_root,
+                USER_MIN_ADDR,
+                code_frame.addr,
+                PTE_USER,
+                |_| {},
+            )
+            .unwrap();
+            unmap_user_page(
+                memory,
+                allocator,
+                master,
+                user_root,
+                USER_MIN_ADDR,
+                |_| {},
+            )
+            .unwrap();
+            destroy_user_address_space(
+                memory,
+                allocator,
+                user_root,
+                master,
+                master,
+                |_| {},
+            )
+            .unwrap();
+            for phys in held {
+                allocator.deallocate(phys).unwrap();
+            }
+        }
     }
 
     fn verify_reclaimed_frames_are_zero(
@@ -433,7 +475,7 @@ mod tests {
     #[test]
     fn m2d03_loads_rx_ro_rw_bss_and_guarded_stack_transactionally() {
         let (mut memory, mut allocator, master, sections) = fixture();
-        prime_hhdm_split(&mut memory, &mut allocator, master);
+        prime_hhdm_splits(&mut memory, &mut allocator, master);
         let baseline = allocator.free_frames();
         let elf = sample_elf();
         let mut scratch = AliasAuditScratch::new();
