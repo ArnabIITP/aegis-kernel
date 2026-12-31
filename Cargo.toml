@@ -4,6 +4,9 @@ members = [
     "crates/aegis-core",
     "kernel",
 ]
+exclude = [
+    "user",
+]
 resolver = "2"
 
 [profile.dev]

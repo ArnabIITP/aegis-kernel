@@ -1,0 +1,22 @@
+[package]
+name = "aegis-user-m2d"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Standalone no_std Ring 3 probe ELF for Aegis Kernel M2-D."
+
+[[bin]]
+name = "aegis-user-m2d"
+path = "src/main.rs"
+test = false
+bench = false
+doc = false
+
+[workspace]
+
+[profile.release]
+panic = "abort"
+opt-level = 2
+lto = true
+codegen-units = 1
+strip = false
