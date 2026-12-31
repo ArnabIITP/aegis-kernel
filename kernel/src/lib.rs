@@ -1278,7 +1278,7 @@ fn run_m2d03_gates(
     });
     let code_bytes_ok = unsafe { mm::hhdm_slice(code_phys, PAGE_SIZE as usize) }
         .map(|bytes| {
-            bytes.get(0x0C..0x0E) == Some(&[0x0F, 0x0B])
+            bytes.get(0x0C..0x0E).is_some_and(|opcode| opcode == [0x0F, 0x0B])
         })
         .unwrap_or(false);
 
