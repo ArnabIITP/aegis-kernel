@@ -521,7 +521,7 @@ mod tests {
     #[test]
     fn m2d03_oom_in_second_segment_rolls_back_rx_frame_and_private_tables() {
         let (mut memory, mut allocator, master, sections) = fixture();
-        prime_hhdm_split(&mut memory, &mut allocator, master);
+        prime_hhdm_splits(&mut memory, &mut allocator, master);
         let mut held = Vec::new();
         while allocator.free_frames() > 5 {
             held.push(allocator.allocate().unwrap().addr);
@@ -544,7 +544,7 @@ mod tests {
     #[test]
     fn m2d03_oom_halfway_through_stack_rolls_back_all_image_pages() {
         let (mut memory, mut allocator, master, sections) = fixture();
-        prime_hhdm_split(&mut memory, &mut allocator, master);
+        prime_hhdm_splits(&mut memory, &mut allocator, master);
         let mut held = Vec::new();
         while allocator.free_frames() > 18 {
             held.push(allocator.allocate().unwrap().addr);
