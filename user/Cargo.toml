@@ -17,6 +17,6 @@ doc = false
 [profile.release]
 panic = "abort"
 opt-level = 2
-lto = true
+lto = false
 codegen-units = 1
 strip = false
