@@ -8,6 +8,7 @@
 //! - Global alias audit walks EVERY present leaf mapping (4 KiB and 2 MiB) across all 512 PML4
 //!   entries and proves NO physical frame has both a writable alias and an executable alias.
 
+use crate::arch_desc::{sanitize_sysret_rflags, SyscallFrame};
 use crate::memory::{PhysFrameAllocator, PhysRange, MAX_MANAGED_FRAMES, MAX_MANAGED_PHYS};
 use aegis_abi::layout::{
     align_down_4k, align_up_4k, HUGE_PAGE_SIZE, KERNEL_STACK_BASE, KERNEL_STACK_SIZE,
@@ -1434,7 +1435,7 @@ pub fn audit_user_pml4<A: PhysTableAccess>(
 mod tests {
     use super::*;
     use crate::memory::ReservationPlanner;
-    use aegis_abi::layout::{USER_NULL_GUARD_END, USER_STACK_BOTTOM};
+    use aegis_abi::layout::{USER_NULL_GUARD_END, USER_STACK_BOTTOM, USER_STACK_TOP};
 
     struct MockPhysMem {
         frames: Vec<[u64; 512]>,
