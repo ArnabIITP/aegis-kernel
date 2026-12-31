@@ -1,5 +1,3 @@
-.intel_syntax noprefix
-
 .section .text._start,"ax",@progbits
 .global _start
 .type _start,@function
