@@ -1,6 +1,6 @@
 //! Runtime Higher-Half GDT, 64-bit TSS (`IST1..IST5`, `RSP0`), and Kernel `GS_BASE` (M2-B).
 
-use crate::cpu::{wrmsr, MSR_IA32_GS_BASE, MSR_IA32_KERNEL_GS_BASE};
+use crate::cpu::{wrmsr, MSR_IA32_FS_BASE, MSR_IA32_GS_BASE, MSR_IA32_KERNEL_GS_BASE};
 use aegis_abi::layout::StackAllocation;
 use aegis_core::arch_desc::{
     Gdt64, PerCpuData, Tss64, IST_DB, IST_DF, IST_GP, IST_MC, IST_NMI, SEL_KERNEL_CODE,
@@ -110,5 +110,26 @@ pub fn init(stacks: &PrivilegeStacks) -> (u64, u64) {
         wrmsr(MSR_IA32_KERNEL_GS_BASE, 0);
 
         (gdt_addr, per_cpu_addr)
+    }
+}
+
+/// Read the active TSS.RSP0 stack top using unaligned-safe access.
+pub fn tss_rsp0() -> u64 {
+    unsafe { (*core::ptr::addr_of!(RUNTIME_TSS)).rsp0() }
+}
+
+/// Restore Ring 0 GS selector (0x10) and kernel GS/FS MSR invariants after terminal Ring 3 return.
+pub fn restore_kernel_gs(per_cpu_addr: u64) {
+    unsafe {
+        asm!(
+            "mov ax, {kdata:x}",
+            "mov gs, ax",
+            kdata = in(reg) SEL_KERNEL_DATA,
+            out("rax") _,
+            options(nostack, preserves_flags)
+        );
+        wrmsr(MSR_IA32_FS_BASE, 0);
+        wrmsr(MSR_IA32_GS_BASE, per_cpu_addr);
+        wrmsr(MSR_IA32_KERNEL_GS_BASE, 0);
     }
 }

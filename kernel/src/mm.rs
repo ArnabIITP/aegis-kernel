@@ -14,6 +14,7 @@ use aegis_core::paging::{
 use core::hint::spin_loop;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::arch::asm;
+use aegis_core::loader::PhysFrameContentAccess;
 
 pub struct HhdmTableAccess;
 
@@ -31,6 +32,24 @@ impl PhysTableAccess for HhdmTableAccess {
     fn zero_frame(&mut self, frame_phys: u64) {
         let ok = scrub_phys_frame(frame_phys);
         assert!(ok, "volatile frame zeroization read-back failed");
+    }
+}
+
+impl PhysFrameContentAccess for HhdmTableAccess {
+    fn frame_bytes(&self, frame_phys: u64) -> Option<&[u8; aegis_abi::layout::PAGE_SIZE as usize]> {
+        if !frame_phys.is_multiple_of(aegis_abi::layout::PAGE_SIZE) {
+            return None;
+        }
+        let virt = phys_to_hhdm(frame_phys)?;
+        Some(unsafe { &*(virt as *const [u8; aegis_abi::layout::PAGE_SIZE as usize]) })
+    }
+
+    fn frame_bytes_mut(&mut self, frame_phys: u64) -> Option<&mut [u8; aegis_abi::layout::PAGE_SIZE as usize]> {
+        if !frame_phys.is_multiple_of(aegis_abi::layout::PAGE_SIZE) {
+            return None;
+        }
+        let virt = phys_to_hhdm(frame_phys)?;
+        Some(unsafe { &mut *(virt as *mut [u8; aegis_abi::layout::PAGE_SIZE as usize]) })
     }
 }
 

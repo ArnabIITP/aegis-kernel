@@ -64,8 +64,10 @@ isr_common_standard:
     mov rdi, rsp                        ; arg0 = &mut ExceptionFrame
     sub rsp, 8                          ; 16-byte align RSP (23*8 + 8 = 192 = 16*12)
     mov rsi, rsp                        ; arg1 = pre-call RSP for live alignment assertion
-    call rust_exception_dispatch
+    call rust_exception_dispatch        ; returns ExceptionDisposition in rax (0=normal, 1=terminal kernel resume)
     add rsp, 8
+    cmp rax, 1                          ; ResumeKernelAfterUserTermination?
+    je .ret_no_swapgs                   ; NEVER swapgs back to user state on terminal return
     cmp qword [rsp + 15 * 8], 0
     je .ret_no_swapgs
     swapgs
@@ -95,8 +97,10 @@ isr_common_paranoid:
     mov rdi, rsp                        ; arg0 = &mut ExceptionFrame
     sub rsp, 8                          ; 16-byte align RSP before call
     mov rsi, rsp                        ; arg1 = pre-call RSP
-    call rust_exception_dispatch
+    call rust_exception_dispatch        ; returns ExceptionDisposition in rax (0=normal, 1=terminal kernel resume)
     add rsp, 8
+    cmp rax, 1                          ; ResumeKernelAfterUserTermination?
+    je .ret_no_swapgs                   ; NEVER swapgs back to user state on terminal return
     cmp qword [rsp + 15 * 8], 0
     je .ret_no_swapgs
     swapgs
@@ -172,6 +176,15 @@ ISR_STD_NOERR      28
 ISR_STD_ERR        29  ; #VC
 ISR_STD_ERR        30  ; #SX
 ISR_STD_NOERR      31
+
+; Unexpected external interrupt stub (vectors 32..255) — paranoid path ensures kernel GS
+; even if an external IRQ ever fires during a user-GS window.
+global isr_vec_unexpected_irq
+isr_vec_unexpected_irq:
+    push qword 0                        ; synthetic error_code
+    push qword 0xFF                     ; sentinel unexpected external IRQ vector
+    push qword 0                        ; did_swapgs = 0
+    jmp isr_common_paranoid
 
 ; Export table of 32 handler pointers for Rust IDT installation
 section .rodata progbits alloc noexec nowrite align=8

@@ -27,7 +27,7 @@ jobs:
         run: cargo clippy -p aegis-abi -p aegis-core --all-targets -- -D warnings
 
   bare-metal-qemu-boot:
-    name: Build Higher-Half Multiboot2 ISO & Verify M2-A/M2-B/M2-C in QEMU
+    name: Build Multiboot2 ISO + User ELF & Verify M2-A..M2-D (CPL=3) in QEMU
     needs: core-tests
     runs-on: ubuntu-24.04
     steps:
@@ -39,31 +39,39 @@ jobs:
         with:
           targets: x86_64-unknown-none
 
-      - name: Install NASM, GRUB2 ISO tools, and QEMU
+      - name: Install NASM, GRUB2 ISO tools, QEMU, and ELF inspection tools
         run: |
           sudo apt-get update
           sudo apt-get install -y nasm grub-pc-bin grub-common xorriso mtools qemu-system-x86 binutils
 
-      - name: Build higher-half bare-metal kernel ELF (strict PHDRS) and bootable ISO
+      - name: Build higher-half kernel ELF, standalone user ELF, and bootable Multiboot2 ISO
         run: |
           chmod +x scripts/build-iso.sh scripts/run-qemu.sh
           ./scripts/build-iso.sh
 
-      - name: Boot aegis-kernel.iso in QEMU (-cpu qemu64,+smep,+smap) & verify M2-A + M2-B + M2-C gates
+      - name: Boot ISO in QEMU (-cpu qemu64,+smep,+smap) & verify M2-A..M2-D gates (including genuine CPL=3)
         run: |
           ./scripts/run-qemu.sh build/aegis-kernel.iso build/qemu-serial.log
-          echo "### Live Aegis Kernel M2-C QEMU Serial Output" >> "$GITHUB_STEP_SUMMARY"
+          echo "### Live Aegis Kernel M2-D QEMU Serial Output" >> "$GITHUB_STEP_SUMMARY"
           echo '```text' >> "$GITHUB_STEP_SUMMARY"
           cat build/qemu-serial.log >> "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload standalone aegis-kernel.iso & M2-C QEMU boot log
+      - name: Upload kernel ELF, user ELF, ISO, readelf reports, checksums, and M2-D QEMU log
         uses: actions/upload-artifact@v4
         with:
-          name: aegis-kernel-iso-and-qemu-log
+          name: aegis-kernel-m2d-artifacts
           path: |
             build/aegis-kernel.iso
             build/aegis-kernel.elf
+            build/aegis-user-m2d.elf
+            build/readelf-phdrs.txt
+            build/readelf-sections.txt
+            build/readelf-relocs.txt
+            build/readelf-user-headers.txt
+            build/readelf-user-phdrs.txt
+            build/readelf-user-relocs.txt
+            build/readelf-user-symbols.txt
             build/SHA256SUMS.txt
             build/qemu-serial.log
           if-no-files-found: error

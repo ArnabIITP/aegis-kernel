@@ -230,6 +230,17 @@ pub struct ExceptionFrame {
     pub ss: u64,
 }
 
+
+/// Explicit return disposition from `rust_exception_dispatch` (M2-D Section 7).
+/// Checked by the assembly exception epilogue BEFORE inspecting `did_swapgs` or popping GPRs,
+/// so terminal Ring 3 containment never executes `swapgs` back to user state.
+#[repr(u64)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExceptionDisposition {
+    IretToInterruptedContext = 0,
+    ResumeKernelAfterUserTermination = 1,
+}
+
 /// Architectural x86_64 exceptions that push a hardware error code.
 pub const fn vector_has_error_code(vector: u8) -> bool {
     matches!(vector, 8 | 10 | 11 | 12 | 13 | 14 | 17 | 21 | 29 | 30)
@@ -298,5 +309,7 @@ mod tests {
         assert!(!vector_has_error_code(1));
         assert!(!vector_has_error_code(2));
         assert!(!vector_has_error_code(3));
+        assert_eq!(ExceptionDisposition::IretToInterruptedContext as u64, 0);
+        assert_eq!(ExceptionDisposition::ResumeKernelAfterUserTermination as u64, 1);
     }
 }
