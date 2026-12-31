@@ -2,6 +2,7 @@
 
 pub mod arch_desc;
 pub mod capability;
+pub mod elf64;
 pub mod ipc;
 pub mod memory;
 pub mod multiboot2;
