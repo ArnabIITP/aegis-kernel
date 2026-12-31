@@ -5,13 +5,22 @@
 
 use core::arch::asm;
 
+pub const MSR_IA32_APIC_BASE: u32 = 0x0000_001B;
+pub const MSR_IA32_FS_BASE: u32 = 0xC000_0100;
 pub const MSR_IA32_GS_BASE: u32 = 0xC000_0101;
 pub const MSR_IA32_KERNEL_GS_BASE: u32 = 0xC000_0102;
+
+pub const APIC_BASE_X2APIC_ENABLE: u64 = 1 << 10;
+pub const APIC_BASE_GLOBAL_ENABLE: u64 = 1 << 11;
+
+pub const PIC1_DATA_PORT: u16 = 0x0021;
+pub const PIC2_DATA_PORT: u16 = 0x00A1;
 
 pub const CR4_FSGSBASE: u64 = 1 << 16;
 pub const CR4_SMEP: u64 = 1 << 20;
 pub const CR4_SMAP: u64 = 1 << 21;
 pub const RFLAGS_TF: u64 = 1 << 8;
+pub const RFLAGS_IF: u64 = 1 << 9;
 pub const RFLAGS_AC: u64 = 1 << 18;
 
 /// Read by `kernel/src/exceptions.S` to execute `clac` strictly when SMAP is active.
@@ -168,5 +177,97 @@ pub fn init_security_features() -> CpuSecurityFeatures {
         smep_enabled: (final_cr4 & CR4_SMEP) != 0,
         smap_enabled: (final_cr4 & CR4_SMAP) != 0,
         fsgsbase_enabled: (final_cr4 & CR4_FSGSBASE) != 0,
+    }
+}
+
+#[inline]
+pub fn read_cs() -> u16 {
+    let val: u16;
+    unsafe {
+        asm!("mov {:x}, cs", out(reg) val, options(nomem, nostack, preserves_flags));
+    }
+    val
+}
+
+#[inline]
+pub fn read_ss() -> u16 {
+    let val: u16;
+    unsafe {
+        asm!("mov {:x}, ss", out(reg) val, options(nomem, nostack, preserves_flags));
+    }
+    val
+}
+
+#[inline]
+pub unsafe fn outb(port: u16, val: u8) {
+    asm!(
+        "out dx, al",
+        in("dx") port,
+        in("al") val,
+        options(nomem, nostack, preserves_flags)
+    );
+}
+
+#[inline]
+pub unsafe fn inb(port: u16) -> u8 {
+    let val: u8;
+    asm!(
+        "in al, dx",
+        out("al") val,
+        in("dx") port,
+        options(nomem, nostack, preserves_flags)
+    );
+    val
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InterruptSafetyStatus {
+    pub pic1_mask: u8,
+    pub pic2_mask: u8,
+    pub apic_present: bool,
+    pub apic_global_enabled: bool,
+}
+
+impl InterruptSafetyStatus {
+    pub const fn is_safe_for_ring3_if1(&self) -> bool {
+        self.pic1_mask == 0xFF && self.pic2_mask == 0xFF && !self.apic_global_enabled
+    }
+}
+
+/// Mask both legacy 8259 PICs using x86 byte I/O (verifying read-back == 0xFF) and
+/// hardware-disable the Local APIC via IA32_APIC_BASE when present so no PIC, LAPIC, or
+/// IOAPIC interrupt can reach an external vector while CPL=3 executes with RFLAGS.IF = 1.
+pub fn mask_external_interrupts_for_ring3() -> InterruptSafetyStatus {
+    let (max_leaf, _, _, _) = cpuid(0, 0);
+    let apic_present = if max_leaf >= 1 {
+        let (_, _, _, edx) = cpuid(1, 0);
+        ((edx >> 9) & 1) != 0
+    } else {
+        false
+    };
+
+    unsafe {
+        outb(PIC1_DATA_PORT, 0xFF);
+        outb(PIC2_DATA_PORT, 0xFF);
+    }
+    let pic1_mask = unsafe { inb(PIC1_DATA_PORT) };
+    let pic2_mask = unsafe { inb(PIC2_DATA_PORT) };
+
+    let apic_global_enabled = if apic_present {
+        let cur = rdmsr(MSR_IA32_APIC_BASE);
+        let disabled = cur & !(APIC_BASE_GLOBAL_ENABLE | APIC_BASE_X2APIC_ENABLE);
+        unsafe {
+            wrmsr(MSR_IA32_APIC_BASE, disabled);
+        }
+        (rdmsr(MSR_IA32_APIC_BASE) & APIC_BASE_GLOBAL_ENABLE) != 0
+    } else {
+        false
+    };
+
+    InterruptSafetyStatus {
+        pic1_mask,
+        pic2_mask,
+        apic_present,
+        apic_global_enabled,
     }
 }

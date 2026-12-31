@@ -8,13 +8,14 @@ pub mod mm;
 pub mod qemu;
 pub mod serial;
 pub mod usercopy;
+pub mod usermode;
 
 use aegis_abi::layout::{
     KERNEL_PHYS_BASE, KERNEL_VIRT_OFFSET, PAGE_SIZE, PHYS_MAP_BASE, USER_MIN_ADDR,
     USER_RESERVED_GAP_START, USER_RESERVED_GAP_END, USER_STACK_BOTTOM, USER_STACK_GUARD_BASE,
     USER_STACK_TOP, StackAllocation,
 };
-use aegis_core::arch_desc::SEL_TSS;
+use aegis_core::arch_desc::{SEL_KERNEL_CODE, SEL_KERNEL_DATA, SEL_TSS, SEL_USER_CODE, SEL_USER_DATA};
 use aegis_core::capability::{CapError, CapHandle, ObjectKind, Rights};
 use aegis_core::elf64::ElfError;
 use aegis_core::loader::ElfLoadError;
@@ -146,8 +147,8 @@ pub extern "C" fn kmain(multiboot_magic: u64, multiboot_info_phys: u64) -> ! {
     serial::init();
 
     kprintln!("==================================================================");
-    kprintln!(" Aegis Kernel v0.2.1-m2b — Privilege, IST & Exception Hardening");
-    kprintln!(" Zero Linux | Zero Fedora | M2_SPEC v0.2.2 Stage M2-A + M2-B");
+    kprintln!(" Aegis Kernel v0.2.2-m2d — ELF64 Loader & Genuine Ring 3 Gate");
+    kprintln!(" Zero Linux | Zero Fedora | M2_SPEC v0.2.2 Stage M2-A..M2-D");
     kprintln!("==================================================================");
 
     let mut failures: u32 = 0;
@@ -740,6 +741,27 @@ extern "C" fn m2_post_transition_main() -> ! {
         user_module,
     );
 
+    let (m2d04_failures, m2d05_failures) = run_m2d04_05_gates(
+        alloc,
+        live_cr3,
+        &sections,
+        &runtime_stack,
+        &priv_stacks,
+        per_cpu_addr,
+        user_module,
+    );
+
+    let m2d06_failures = run_m2d06_regression(
+        &table_access,
+        live_cr3,
+        &sections,
+        &runtime_stack,
+        &priv_stacks,
+        per_cpu_addr,
+        m2a_failures == 0 && m2b_failures == 0 && m2c_failures == 0,
+        m2d03_failures == 0 && m2d04_failures == 0 && m2d05_failures == 0,
+    );
+
     kprintln!("==================================================================");
     if m2a_failures == 0 {
         kprintln!("=== AEGIS_KERNEL_M2A_PASS ===");
@@ -754,17 +776,24 @@ extern "C" fn m2_post_transition_main() -> ! {
         && m2b_failures == 0
         && m2c_failures == 0
         && m2d03_failures == 0
+        && m2d04_failures == 0
+        && m2d05_failures == 0
+        && m2d06_failures == 0
     {
+        kprintln!("=== AEGIS_KERNEL_M2D_PASS ===");
         kprintln!("=== AEGIS_KERNEL_QEMU_BOOT_PASS ===");
         kprintln!("==================================================================");
         qemu::exit_success()
     } else {
         kprintln!(
-            "=== AEGIS_KERNEL_M2D03_FAIL (m2a_failures={}, m2b_failures={}, m2c_failures={}, m2d03_failures={}) ===",
+            "=== AEGIS_KERNEL_M2D_FAIL (m2a={}, m2b={}, m2c={}, m2d03={}, m2d04={}, m2d05={}, m2d06={}) ===",
             m2a_failures,
             m2b_failures,
             m2c_failures,
-            m2d03_failures
+            m2d03_failures,
+            m2d04_failures,
+            m2d05_failures,
+            m2d06_failures
         );
         kprintln!("==================================================================");
         qemu::exit_failure()
@@ -1430,3 +1459,304 @@ fn run_m2d03_gates(
     failures
 }
 
+
+/// Live M2D-04 (controlled CPL=3 entry & Ring 3 trap invariants) and M2D-05 (explicit
+/// terminal ExceptionDisposition, master-CR3 switch, and kernel-continuation teardown).
+fn run_m2d04_05_gates(
+    alloc: &mut PhysFrameAllocator,
+    master_pml4: u64,
+    sections: &KernelSectionLayout,
+    runtime_stack: &StackAllocation,
+    priv_stacks: &gdt::PrivilegeStacks,
+    per_cpu_addr: u64,
+    user_module: BootModule,
+) -> (u32, u32) {
+    let mut m2d04_failures = 0u32;
+    let mut m2d05_failures = 0u32;
+    let master = master_pml4 & PTE_ADDR_MASK;
+
+    // 1. Interrupt safety before entering CPL=3 with RFLAGS = 0x202 (IF = 1):
+    //    mask & read back both 8259 PICs, hardware-disable LAPIC, and verify all 256 IDT gates.
+    let irq_safety = cpu::mask_external_interrupts_for_ring3();
+    let idt_all_present = idt::all_idt_entries_present_dpl0();
+    if !irq_safety.is_safe_for_ring3_if1() || !idt_all_present {
+        kprintln!(
+            "[FAIL] M2D-04: interrupt safety failed pic1={:#x} pic2={:#x} apic_present={} apic_en={} idt_256={}",
+            irq_safety.pic1_mask,
+            irq_safety.pic2_mask,
+            irq_safety.apic_present,
+            irq_safety.apic_global_enabled,
+            idt_all_present
+        );
+        return (1, 1);
+    }
+
+    // 2. Load the validated named user ELF cleanly on MASTER_PML4_PHYS.
+    let free_before_load = alloc.free_frames();
+    let scratch = unsafe { &mut *core::ptr::addr_of_mut!(AUDIT_SCRATCH) };
+    let image = match crate::loader::load_user_module(
+        user_module,
+        alloc,
+        master,
+        sections,
+        scratch,
+    ) {
+        Ok(img) => img,
+        Err(error) => {
+            kprintln!("[FAIL] M2D-04: failed loading user ELF before CPL=3 entry: {:?}", error);
+            return (1, 1);
+        }
+    };
+
+    let access = mm::HhdmTableAccess;
+    let code_phys = match lookup_effective(&access, image.root_phys, USER_MIN_ADDR) {
+        Some((phys, false, true, true)) => phys,
+        other => {
+            kprintln!("[FAIL] M2D-04: unexpected code mapping before CPL=3 entry: {:?}", other);
+            let _ = crate::loader::destroy_user_image(&image, alloc, master);
+            return (1, 1);
+        }
+    };
+    let stack_top_page_va = USER_STACK_TOP - PAGE_SIZE;
+    let stack_top_phys = match lookup_effective(&access, image.root_phys, stack_top_page_va) {
+        Some((phys, true, false, true)) => phys,
+        other => {
+            kprintln!("[FAIL] M2D-04: unexpected top stack page mapping: {:?}", other);
+            let _ = crate::loader::destroy_user_image(&image, alloc, master);
+            return (1, 1);
+        }
+    };
+
+    // 3. Enter genuine hardware CPL=3 via iretq and capture trap telemetry + post-return state.
+    let outcome = match crate::usermode::run_m2d_user_probe(
+        &image,
+        master,
+        runtime_stack,
+        priv_stacks,
+    ) {
+        Ok(o) => o,
+        Err(err) => {
+            kprintln!("[FAIL] M2D-04: Ring 3 trampoline preflight failed: {:?}", err);
+            let _ = crate::loader::destroy_user_image(&image, alloc, master);
+            return (1, 1);
+        }
+    };
+
+    // Verify physical user stack top qword was written by CPL=3 `push rax` before scrubbing!
+    let user_stack_push_observed = unsafe { mm::hhdm_slice(stack_top_phys, PAGE_SIZE as usize) }
+        .and_then(|page| page.get(4088..4096))
+        .map(|slot| {
+            u64::from_le_bytes([
+                slot[0], slot[1], slot[2], slot[3], slot[4], slot[5], slot[6], slot[7],
+            ]) == crate::usermode::M2D_EXPECTED_STACK_SENTINEL
+        })
+        .unwrap_or(false);
+
+    let r = outcome.trap_report;
+    let m2d04_ok = r.passed
+        && r.trap_count == 1
+        && r.armed_when_hit
+        && r.vector == 6
+        && r.error_code == 0
+        && r.cs == SEL_USER_CODE as u64
+        && r.ss == SEL_USER_DATA as u64
+        && r.rip == crate::usermode::M2D_EXPECTED_UD2_RIP
+        && r.rsp == USER_STACK_TOP
+        && r.rbx == crate::usermode::M2D_EXPECTED_STACK_SENTINEL
+        && r.rflags == crate::usermode::M2D_EXPECTED_USER_RFLAGS
+        && r.active_cr3 == image.root_phys
+        && r.on_rsp0
+        && r.did_swapgs == 1
+        && r.gs_base_in_handler == per_cpu_addr
+        && r.abi_aligned
+        && r.live_ac_clear
+        && r.ud2_bytes_ok
+        && user_stack_push_observed;
+
+    if m2d04_ok {
+        kprintln!(
+            "[PASS] M2D-04: genuine CPL=3 #UD verified (CS={:#x} SS={:#x} RIP={:#x} [0F 0B] RSP={:#x} RBX={:#x} RFLAGS={:#x} CR3={:#x} RSP0=ok did_swapgs=1 GS={:#x} PIC=0xFF/0xFF LAPIC=off)",
+            r.cs,
+            r.ss,
+            r.rip,
+            r.rsp,
+            r.rbx,
+            r.rflags,
+            r.active_cr3,
+            r.gs_base_in_handler
+        );
+    } else {
+        kprintln!(
+            "[FAIL] M2D-04: passed={} count={} armed={} vec={} err={} cs={:#x} ss={:#x} rip={:#x} rsp={:#x} rbx={:#x} rflags={:#x} cr3={:#x} rsp0={} swapgs={} gs={:#x} ud2={:02x?}/{} stk_push={}",
+            r.passed,
+            r.trap_count,
+            r.armed_when_hit,
+            r.vector,
+            r.error_code,
+            r.cs,
+            r.ss,
+            r.rip,
+            r.rsp,
+            r.rbx,
+            r.rflags,
+            r.active_cr3,
+            r.on_rsp0,
+            r.did_swapgs,
+            r.gs_base_in_handler,
+            r.ud2_bytes,
+            r.ud2_bytes_ok,
+            user_stack_push_observed
+        );
+        m2d04_failures += 1;
+    }
+
+    // 4. M2D-05: Kernel continuation invariants + master-CR3 teardown + zero-leak scrub proof.
+    let destroy_ok = crate::loader::destroy_user_image(&image, alloc, master).is_ok();
+    let exact_free_frames = alloc.free_frames() == free_before_load;
+    let code_alias_restored = lookup_effective(&access, master, PHYS_MAP_BASE + code_phys)
+        .is_some_and(|(phys, writable, executable, user)| {
+            phys == code_phys && writable && !executable && !user
+        });
+    let code_scrubbed = unsafe { mm::hhdm_slice(code_phys, PAGE_SIZE as usize) }
+        .map(|page| page.iter().all(|b| *b == 0))
+        .unwrap_or(false);
+    let stack_scrubbed = unsafe { mm::hhdm_slice(stack_top_phys, PAGE_SIZE as usize) }
+        .map(|page| page.iter().all(|b| *b == 0))
+        .unwrap_or(false);
+
+    let continuation_ok = outcome.trampoline_status == 1
+        && outcome.post_cr3 == master
+        && outcome.post_gs_base == per_cpu_addr
+        && outcome.post_kernel_gs_base == 0
+        && outcome.post_cs == SEL_KERNEL_CODE
+        && outcome.post_ss == SEL_KERNEL_DATA
+        && outcome.on_kernel_caller_stack
+        && (outcome.post_rflags & (cpu::RFLAGS_IF | cpu::RFLAGS_AC)) == 0
+        && !crate::usermode::probe_is_armed()
+        && r.trap_count == 1;
+
+    if continuation_ok
+        && destroy_ok
+        && exact_free_frames
+        && code_alias_restored
+        && code_scrubbed
+        && stack_scrubbed
+    {
+        kprintln!(
+            "[PASS] M2D-05: explicit terminal disposition resumed Ring 0 (CS={:#x} SS={:#x} CR3={:#x} GS={:#x} IF=0 AC=0 trap_count=1); user image torn down, code+stack scrubbed, HHDM alias RW+NX restored, free_frames={} exact",
+            outcome.post_cs,
+            outcome.post_ss,
+            outcome.post_cr3,
+            outcome.post_gs_base,
+            alloc.free_frames()
+        );
+    } else {
+        kprintln!(
+            "[FAIL] M2D-05: status={} cont={} cr3={:#x} gs={:#x} kgs={:#x} cs={:#x} ss={:#x} stk={} rflags={:#x} destroy={} free_exact={} alias={} code_zero={} stack_zero={}",
+            outcome.trampoline_status,
+            continuation_ok,
+            outcome.post_cr3,
+            outcome.post_gs_base,
+            outcome.post_kernel_gs_base,
+            outcome.post_cs,
+            outcome.post_ss,
+            outcome.on_kernel_caller_stack,
+            outcome.post_rflags,
+            destroy_ok,
+            exact_free_frames,
+            code_alias_restored,
+            code_scrubbed,
+            stack_scrubbed
+        );
+        m2d05_failures += 1;
+    }
+
+    (m2d04_failures, m2d05_failures)
+}
+
+/// Live M2D-06 post-CPL3 full regression verification (master W^X, 7 guards, CPU/TR/GS,
+/// and live M2-B hardware exception probes after Ring 3 execution and teardown).
+#[allow(clippy::too_many_arguments)]
+fn run_m2d06_regression(
+    table_access: &mm::HhdmTableAccess,
+    master_pml4: u64,
+    sections: &KernelSectionLayout,
+    runtime_stack: &StackAllocation,
+    priv_stacks: &gdt::PrivilegeStacks,
+    per_cpu_addr: u64,
+    prior_abc_ok: bool,
+    prior_m2d_ok: bool,
+) -> u32 {
+    let scratch = unsafe { &mut *core::ptr::addr_of_mut!(AUDIT_SCRATCH) };
+    let master_audit_ok = audit_master_pml4(
+        table_access,
+        master_pml4,
+        sections,
+        runtime_stack,
+        scratch,
+    )
+    .is_ok();
+    let seven_guards_ok = priv_stacks
+        .as_array()
+        .iter()
+        .all(|stack| audit_kernel_stack(table_access, master_pml4, stack).is_ok());
+
+    let cr4 = cpu::read_cr4();
+    let cpu_ok = (cr4 & cpu::CR4_SMEP) != 0
+        && (cr4 & cpu::CR4_SMAP) != 0
+        && (cr4 & cpu::CR4_FSGSBASE) == 0
+        && cpu::read_tr() == SEL_TSS
+        && cpu::read_gs_base() == per_cpu_addr
+        && (mm::read_cr3() & PTE_ADDR_MASK) == (master_pml4 & PTE_ADDR_MASK);
+
+    let bp_before = idt::BREAKPOINT_HITS.load(Ordering::SeqCst);
+    idt::trigger_breakpoint();
+    let bp_ok = idt::BREAKPOINT_HITS.load(Ordering::SeqCst) == bp_before + 1
+        && idt::BREAKPOINT_OK.load(Ordering::SeqCst);
+
+    idt::run_m2b_db_tf_normal_probe();
+    let tf_norm = (cpu::read_rflags() & cpu::RFLAGS_TF) == 0;
+    let gs_post = idt::run_m2b_db_tf_paranoid_probe();
+    let tf_par = (cpu::read_rflags() & cpu::RFLAGS_TF) == 0;
+    let db_ok = idt::DB_NORMAL_OK.load(Ordering::SeqCst)
+        && idt::DB_PARANOID_OK.load(Ordering::SeqCst)
+        && tf_norm
+        && tf_par
+        && gs_post == 0
+        && cpu::read_gs_base() == per_cpu_addr;
+
+    let gp_ok = unsafe { idt::aegis_m2b_probe_gp() } == 1 && idt::GP_PROBE_OK.load(Ordering::SeqCst);
+    let pf_ok = unsafe { idt::aegis_m2b_probe_pf_ac() } == 1
+        && idt::PF_AC_PROBE_OK.load(Ordering::SeqCst)
+        && (cpu::read_rflags() & cpu::RFLAGS_AC) == 0;
+
+    if master_audit_ok
+        && seven_guards_ok
+        && cpu_ok
+        && bp_ok
+        && db_ok
+        && gp_ok
+        && pf_ok
+        && prior_abc_ok
+        && prior_m2d_ok
+    {
+        kprintln!(
+            "[PASS] M2D-06: post-CPL3 regression passed (master W^X 0 aliases, 7/7 guards, SMEP/SMAP/TR/GS, #BP/TF-#DB/#GP/#PF+AC, M2-A/B/C/D03-05 clean)"
+        );
+        0
+    } else {
+        kprintln!(
+            "[FAIL] M2D-06: master_audit={} guards={} cpu={} bp={} db={} gp={} pf={} abc={} d03_05={}",
+            master_audit_ok,
+            seven_guards_ok,
+            cpu_ok,
+            bp_ok,
+            db_ok,
+            gp_ok,
+            pf_ok,
+            prior_abc_ok,
+            prior_m2d_ok
+        );
+        1
+    }
+}

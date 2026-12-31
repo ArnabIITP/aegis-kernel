@@ -2,14 +2,20 @@
 
 use crate::cpu::{read_cr2, read_gs_base, read_rflags, smap_enabled, RFLAGS_AC, RFLAGS_TF};
 use crate::gdt::{PrivilegeStacks, AEGIS_PER_CPU_ADDR};
+use crate::mm::{self, HhdmTableAccess};
+use crate::usermode::{self, M2dTrapReport};
+use aegis_abi::layout::PAGE_SIZE;
 use aegis_core::arch_desc::{
-    ExceptionFrame, IST_DB, IST_DF, IST_GP, IST_MC, IST_NMI, SEL_KERNEL_CODE,
+    ExceptionDisposition, ExceptionFrame, IST_DB, IST_DF, IST_GP, IST_MC, IST_NMI,
+    SEL_KERNEL_CODE, SEL_USER_CODE, SEL_USER_DATA,
 };
+use aegis_core::paging::{lookup_effective, PTE_ADDR_MASK};
 use core::arch::asm;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 extern "C" {
     static AEGIS_ISR_TABLE: [u64; 32];
+    fn isr_vec_unexpected_irq();
     static aegis_m2b_gp_fault_site: u8;
     static aegis_m2b_gp_recover: u8;
     static aegis_m2b_pf_fault_site: u8;
@@ -116,30 +122,50 @@ static mut IDT: [IdtEntry; 256] = [IdtEntry::missing(); 256];
 pub fn init_early() {
     unsafe {
         let idt = &mut *core::ptr::addr_of_mut!(IDT);
-        for (vec, entry) in idt.iter_mut().enumerate().take(32) {
-            entry.set_handler(AEGIS_ISR_TABLE[vec], 0, 0x8E);
+        let unexpected = isr_vec_unexpected_irq as *const () as u64;
+        for (vec, entry) in idt.iter_mut().enumerate() {
+            if vec < 32 {
+                entry.set_handler(AEGIS_ISR_TABLE[vec], 0, 0x8E);
+            } else {
+                entry.set_handler(unexpected, 0, 0x8E);
+            }
         }
         load_idt();
     }
 }
 
-/// Full M2-B IDT activation wiring IST1..IST5 (#DF, NMI, #MC, #DB, #GP) after `ltr 0x28`.
+/// Full M2-B/M2-D IDT activation wiring IST1..IST5 (#DF, NMI, #MC, #DB, #GP) after `ltr 0x28`,
+/// plus present Ring 0 fatal stubs on all external vectors 32..255.
 pub fn install_m2b_ist_idt(stacks: PrivilegeStacks) {
     unsafe {
         REGISTERED_STACKS = Some(stacks);
         let idt = &mut *core::ptr::addr_of_mut!(IDT);
-        for (vec, entry) in idt.iter_mut().enumerate().take(32) {
-            let ist = match vec {
-                8 => IST_DF,
-                2 => IST_NMI,
-                18 => IST_MC,
-                1 => IST_DB,
-                13 => IST_GP,
-                _ => 0,
-            };
-            entry.set_handler(AEGIS_ISR_TABLE[vec], ist, 0x8E);
+        let unexpected = isr_vec_unexpected_irq as *const () as u64;
+        for (vec, entry) in idt.iter_mut().enumerate() {
+            if vec < 32 {
+                let ist = match vec {
+                    8 => IST_DF,
+                    2 => IST_NMI,
+                    18 => IST_MC,
+                    1 => IST_DB,
+                    13 => IST_GP,
+                    _ => 0,
+                };
+                entry.set_handler(AEGIS_ISR_TABLE[vec], ist, 0x8E);
+            } else {
+                entry.set_handler(unexpected, 0, 0x8E);
+            }
         }
         load_idt();
+    }
+}
+
+/// Confirm every IDT entry 0..255 is Present (P=1) and Ring 0 only (DPL=0).
+pub fn all_idt_entries_present_dpl0() -> bool {
+    unsafe {
+        let idt = &*core::ptr::addr_of!(IDT);
+        idt.iter()
+            .all(|e| (e.type_attr & 0x80) != 0 && (e.type_attr & 0x60) == 0)
     }
 }
 
@@ -157,12 +183,127 @@ pub fn trigger_breakpoint() {
     }
 }
 
+fn handle_user_origin_exception(
+    frame: &mut ExceptionFrame,
+    frame_addr: u64,
+    abi_aligned: bool,
+    stacks: Option<PrivilegeStacks>,
+    expected_gs: u64,
+) -> ExceptionDisposition {
+    let armed = usermode::take_probe_armed();
+    let exp = usermode::expectation();
+    let active_cr3 = mm::read_cr3() & PTE_ADDR_MASK;
+    let gs_now = read_gs_base();
+    let live_ac_clear = (read_rflags() & RFLAGS_AC) == 0;
+    let on_rsp0 = stacks
+        .map(|s| s.rsp0.contains_rsp(frame_addr) && !s.rsp0.in_guard_page(frame_addr))
+        .unwrap_or(false);
+
+    // SMAP-safe opcode read: translate frame.rip through active user PML4 and read via HHDM,
+    // never dereferencing a Ring 3 virtual address directly while SMAP is active.
+    let ud2_bytes_opt = if frame.vector == 6 {
+        let page_off = (frame.rip & (PAGE_SIZE - 1)) as usize;
+        if page_off + 2 <= PAGE_SIZE as usize {
+            lookup_effective(&HhdmTableAccess, active_cr3, frame.rip).and_then(
+                |(phys, writable, executable, user)| {
+                    if writable || !executable || !user {
+                        return None;
+                    }
+                    unsafe { mm::hhdm_slice(phys, 2) }.map(|b| [b[0], b[1]])
+                },
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let ud2_bytes = ud2_bytes_opt.unwrap_or([0, 0]);
+    let ud2_bytes_ok = ud2_bytes == [0x0F, 0x0B];
+
+    let rip_in_rx_bytes = frame.rip >= exp.rx_vaddr_start
+        && frame.rip.checked_add(2).is_some_and(|end| end <= exp.rx_init_end);
+    let rsp_in_user_stack =
+        frame.rsp >= exp.user_stack_bottom && frame.rsp <= exp.user_stack_top;
+
+    let passed = armed
+        && frame.vector == 6
+        && frame.error_code == 0
+        && frame.cs == SEL_USER_CODE as u64
+        && (frame.cs & 3) == 3
+        && frame.ss == SEL_USER_DATA as u64
+        && frame.rip == exp.expected_rip
+        && rip_in_rx_bytes
+        && frame.rsp == exp.expected_rsp
+        && rsp_in_user_stack
+        && frame.rbx == exp.expected_rbx
+        && frame.rflags == exp.expected_rflags
+        && active_cr3 == exp.user_cr3
+        && on_rsp0
+        && frame.did_swapgs == 1
+        && expected_gs != 0
+        && gs_now == expected_gs
+        && abi_aligned
+        && live_ac_clear
+        && ud2_bytes_ok;
+
+    usermode::record_trap_report(M2dTrapReport {
+        trap_count: 0,
+        passed,
+        armed_when_hit: armed,
+        vector: frame.vector,
+        error_code: frame.error_code,
+        cs: frame.cs,
+        ss: frame.ss,
+        rip: frame.rip,
+        rsp: frame.rsp,
+        rbx: frame.rbx,
+        rflags: frame.rflags,
+        active_cr3,
+        on_rsp0,
+        did_swapgs: frame.did_swapgs,
+        gs_base_in_handler: gs_now,
+        abi_aligned,
+        live_ac_clear,
+        ud2_bytes,
+        ud2_bytes_ok,
+    });
+
+    // Immediately switch CR3 back to MASTER_PML4_PHYS inside the terminal handler;
+    // allocator-backed UserAddressSpace teardown runs in the resumed kernel continuation.
+    if exp.master_cr3 != 0 {
+        unsafe {
+            mm::write_cr3(exp.master_cr3);
+        }
+    }
+
+    if usermode::install_kernel_continuation(frame, if passed { 1 } else { 0 }) {
+        return ExceptionDisposition::ResumeKernelAfterUserTermination;
+    }
+
+    crate::kprintln!(
+        "[AEGIS-KERNEL] FATAL: Ring 3 exception vec={} rip={:#x} with no active kernel continuation",
+        frame.vector,
+        frame.rip
+    );
+    crate::qemu::exit_failure();
+}
+
 #[no_mangle]
-pub extern "C" fn rust_exception_dispatch(frame: &mut ExceptionFrame, pre_call_rsp: u64) {
+pub extern "C" fn rust_exception_dispatch(
+    frame: &mut ExceptionFrame,
+    pre_call_rsp: u64,
+) -> ExceptionDisposition {
     let frame_addr = (frame as *const ExceptionFrame) as u64;
     let abi_aligned = pre_call_rsp.is_multiple_of(16);
     let stacks = unsafe { REGISTERED_STACKS };
     let expected_gs = unsafe { AEGIS_PER_CPU_ADDR };
+
+    // Genuine CPL=3-origin exception containment path (M2D-04 / M2D-05).
+    // Unexpected user-origin faults are contained to the process rather than resumed.
+    if (frame.cs & 3) == 3 && usermode::continuation_active() {
+        return handle_user_origin_exception(frame, frame_addr, abi_aligned, stacks, expected_gs);
+    }
 
     match frame.vector {
         3 => {
@@ -225,7 +366,7 @@ pub extern "C" fn rust_exception_dispatch(frame: &mut ExceptionFrame, pre_call_r
             if frame.rip == gp_site && abi_aligned && on_ist5 && gs_ok && frame.did_swapgs == 0 {
                 GP_PROBE_OK.store(true, Ordering::SeqCst);
                 frame.rip = gp_rec;
-                return;
+                return ExceptionDisposition::IretToInterruptedContext;
             }
             crate::kprintln!(
                 "[AEGIS-KERNEL] FATAL #GP vec=13 err={:#x} rip={:#x} cs={:#x} rsp={:#x} on_ist5={}",
@@ -256,7 +397,7 @@ pub extern "C" fn rust_exception_dispatch(frame: &mut ExceptionFrame, pre_call_r
                     frame.rax = if smap_enabled() { 1 } else { 0 };
                     frame.rip = copy_fault;
                     USER_COPY_FIXUP_HITS.fetch_add(1, Ordering::SeqCst);
-                    return;
+                    return ExceptionDisposition::IretToInterruptedContext;
                 }
                 crate::kprintln!(
                     "[FAIL] M2-C user-copy #PF fixup invariant: aligned={} live_ac_clear={} saved_ac_set={} smap={} rip={:#x} cr2={:#x}",
@@ -289,7 +430,7 @@ pub extern "C" fn rust_exception_dispatch(frame: &mut ExceptionFrame, pre_call_r
                 {
                     frame.rip = smap_recover;
                     SMAP_PROBE_OK.store(true, Ordering::SeqCst);
-                    return;
+                    return ExceptionDisposition::IretToInterruptedContext;
                 }
                 crate::kprintln!(
                     "[FAIL] M2-C SMAP enforcement invariant: armed={} aligned={} cr2={:#x} expected={:#x} err={:#x} live_ac_clear={} saved_ac_clear={}",
@@ -315,7 +456,7 @@ pub extern "C" fn rust_exception_dispatch(frame: &mut ExceptionFrame, pre_call_r
                     frame.rflags &= !RFLAGS_AC;
                     frame.rip = pf_rec;
                     PF_AC_PROBE_OK.store(true, Ordering::SeqCst);
-                    return;
+                    return ExceptionDisposition::IretToInterruptedContext;
                 }
                 crate::kprintln!(
                     "[FAIL] #PF AC probe invariant failed: aligned={} live_ac_clear={} saved_ac_was_set={} cr2={:#x}",
@@ -349,4 +490,5 @@ pub extern "C" fn rust_exception_dispatch(frame: &mut ExceptionFrame, pre_call_r
             crate::qemu::exit_failure();
         }
     }
+    ExceptionDisposition::IretToInterruptedContext
 }

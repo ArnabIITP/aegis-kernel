@@ -11,6 +11,7 @@ echo "==> [1/5] Assembling Multiboot2 bootstrap & normalized exception stubs..."
 nasm -f elf64 kernel/src/boot.S -o build/boot.o
 nasm -f elf64 kernel/src/exceptions.S -o build/exceptions.o
 nasm -f elf64 kernel/src/usercopy.S -o build/usercopy.o
+nasm -f elf64 kernel/src/usermode.S -o build/usermode.o
 
 echo "==> [2/5] Building independent no_std user ELF64 (x86_64-unknown-none, code-model=small)..."
 USER_LINKER_PATH="$ROOT_DIR/user/linker.ld"
@@ -132,6 +133,7 @@ ld -z max-page-size=0x1000 --fatal-warnings -T kernel/linker.ld \
     build/boot.o \
     build/exceptions.o \
     build/usercopy.o \
+    build/usermode.o \
     target/x86_64-unknown-none/release/libaegis_kernel.a
 
 if command -v readelf >/dev/null 2>&1; then
@@ -243,4 +245,4 @@ echo "==> [PASS] ISO contains byte-identical kernel ELF, M2-A fixture, and named
 
 sha256sum build/aegis-kernel.elf build/aegis-user-m2d.elf build/aegis-kernel.iso > build/SHA256SUMS.txt
 cat build/SHA256SUMS.txt
-echo "==> M2D-02 standalone user ELF and GRUB module packaging complete. No Ring 3 execution is claimed."
+echo "==> Standalone Aegis Kernel M2-D ISO & user ELF ready: build/aegis-kernel.iso"
