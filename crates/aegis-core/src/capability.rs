@@ -1,8 +1,12 @@
 //! Capability-Table Data Structure (`CSpace`) with attenuation-only derivation and revocation.
 //!
-//! Milestone M1 scope: pure `no_std` capability table and rights logic.
-//! `mint()` is public to the kernel crate and unit tests; hardware-enforced Ring 0 / Ring 3
-//! isolation preventing untrusted user processes from invoking `mint()` begins in Milestone M2.
+//! Pure `no_std` capability table and rights logic shared with M2-E syscalls (`SYS_CAP_DERIVE`,
+//! `SYS_CAP_DROP`). `mint()` is kernel-private and never exposed as a Ring 3 syscall.
+
+use aegis_abi::syscall::{
+    decode_cap_handle, encode_cap_handle, RIGHTS_KNOWN_MASK, RIGHT_GRANT, RIGHT_READ, RIGHT_RECV,
+    RIGHT_REVOKE, RIGHT_SEND, RIGHT_WRITE,
+};
 
 pub const MAX_CAPS_PER_SPACE: usize = 32;
 
@@ -11,13 +15,21 @@ pub struct Rights(u16);
 
 impl Rights {
     pub const NONE: Self = Self(0);
-    pub const READ: Self = Self(1 << 0);
-    pub const WRITE: Self = Self(1 << 1);
-    pub const SEND: Self = Self(1 << 2);
-    pub const RECV: Self = Self(1 << 3);
-    pub const GRANT: Self = Self(1 << 4);
-    pub const REVOKE: Self = Self(1 << 5);
-    pub const ALL: Self = Self(0b11_1111);
+    pub const READ: Self = Self(RIGHT_READ);
+    pub const WRITE: Self = Self(RIGHT_WRITE);
+    pub const SEND: Self = Self(RIGHT_SEND);
+    pub const RECV: Self = Self(RIGHT_RECV);
+    pub const GRANT: Self = Self(RIGHT_GRANT);
+    pub const REVOKE: Self = Self(RIGHT_REVOKE);
+    pub const ALL: Self = Self(RIGHTS_KNOWN_MASK);
+
+    /// Strictly decode an untrusted 64-bit Ring 3 rights mask; rejects any unknown bit.
+    pub const fn from_u64_strict(raw: u64) -> Option<Self> {
+        if (raw & !(RIGHTS_KNOWN_MASK as u64)) != 0 {
+            return None;
+        }
+        Some(Self(raw as u16))
+    }
 
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
@@ -44,6 +56,19 @@ pub enum ObjectKind {
 pub struct CapHandle {
     pub slot: u16,
     pub generation: u32,
+}
+
+impl CapHandle {
+    pub const fn to_abi_u64(self) -> u64 {
+        encode_cap_handle(self.slot, self.generation)
+    }
+
+    pub const fn from_abi_u64(raw: u64) -> Option<Self> {
+        match decode_cap_handle(raw) {
+            Some((slot, generation)) => Some(Self { slot, generation }),
+            None => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,7 +161,8 @@ impl CSpace {
     }
 
     /// Derive a new capability with equal or strictly fewer rights (attenuation-only).
-    /// Attempting to request any right not present on the source handle fails with EscalationDenied.
+    /// Requires `Rights::GRANT` on `source`. Requesting any right not present on `source`
+    /// fails with `CapError::EscalationDenied`.
     pub fn derive(
         &mut self,
         source: CapHandle,
@@ -159,7 +185,8 @@ impl CSpace {
         self.mint(parent.object_id, parent.kind, requested_rights)
     }
 
-    /// Revoke a specific capability handle (invalidates the handle permanently).
+    /// Self-removal (`SYS_CAP_DROP`) / local revocation: permanently invalidates the handle
+    /// in this `CSpace` without requiring `Rights::REVOKE`.
     pub fn revoke(&mut self, handle: CapHandle) -> Result<(), CapError> {
         let idx = handle.slot as usize;
         if idx >= MAX_CAPS_PER_SPACE {
@@ -222,5 +249,55 @@ mod tests {
             cs.verify(ro_only, ObjectKind::MemoryRegion, Rights::READ),
             Err(CapError::InvalidOrRevoked)
         );
+    }
+
+    #[test]
+    fn m2e01_strict_rights_decoding_grant_derivation_and_drop_lifecycle() {
+        assert_eq!(Rights::from_u64_strict(0), Some(Rights::NONE));
+        assert_eq!(
+            Rights::from_u64_strict((RIGHT_SEND | RIGHT_GRANT) as u64),
+            Some(Rights::SEND.union(Rights::GRANT))
+        );
+        // Any unknown right bit must be rejected.
+        assert_eq!(Rights::from_u64_strict(1 << 6), None);
+        assert_eq!(Rights::from_u64_strict(1 << 63), None);
+
+        let mut cs = CSpace::new();
+        let send_grant = cs
+            .mint(100, ObjectKind::Endpoint, Rights::SEND.union(Rights::GRANT))
+            .unwrap();
+        let raw = send_grant.to_abi_u64();
+        assert_eq!(CapHandle::from_abi_u64(raw), Some(send_grant));
+        assert_eq!(CapHandle::from_abi_u64(raw | (1u64 << 48)), None);
+
+        // Attenuation without GRANT succeeds; derived handle cannot derive further.
+        let send_only = cs.derive(send_grant, Rights::SEND).unwrap();
+        assert_eq!(
+            cs.derive(send_only, Rights::SEND),
+            Err(CapError::InsufficientRights)
+        );
+        // Escalation to RECV fails even when GRANT is held.
+        assert_eq!(
+            cs.derive(send_grant, Rights::SEND.union(Rights::RECV)),
+            Err(CapError::EscalationDenied)
+        );
+
+        // Self-drop works without Rights::REVOKE; second drop fails.
+        assert!(cs.revoke(send_only).is_ok());
+        assert_eq!(cs.revoke(send_only), Err(CapError::InvalidOrRevoked));
+        assert_eq!(
+            cs.verify(send_only, ObjectKind::Endpoint, Rights::SEND),
+            Err(CapError::InvalidOrRevoked)
+        );
+        // Dropping derived handle does not revoke its parent.
+        assert!(cs
+            .verify(send_grant, ObjectKind::Endpoint, Rights::SEND)
+            .is_ok());
+
+        // Filling all 32 slots returns TableFull (-ENOMEM).
+        for _ in 0..(MAX_CAPS_PER_SPACE - 1) {
+            cs.derive(send_grant, Rights::SEND).unwrap();
+        }
+        assert_eq!(cs.derive(send_grant, Rights::SEND), Err(CapError::TableFull));
     }
 }

@@ -1066,6 +1066,87 @@ pub fn validate_user_buffer<A: PhysTableAccess>(
     Ok(())
 }
 
+
+/// Failure reasons for the mandatory pre-`SYSRETQ` validation gate (M2_SPEC v0.2.2 Section 5.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SysretValidationError {
+    NonCanonicalRip,
+    RipOutOfUserRange,
+    RipUnmapped,
+    RipNotUserAccessible,
+    RipNotExecutable,
+    RipWritable,
+    NonCanonicalRsp,
+    RspOutOfUserRange,
+    RspUnmapped,
+    RspNotUserAccessible,
+    RspNotWritable,
+    RspExecutable,
+}
+
+#[inline]
+pub const fn is_canonical_x86_64(addr: u64) -> bool {
+    let top = addr >> 47;
+    top == 0 || top == 0x1_FFFF
+}
+
+/// Mandatory Ring 0 pre-`SYSRETQ` validation gate (M2_SPEC v0.2.2 Section 5.1):
+/// 1. `frame.rcx` (user RIP) must be canonical, inside `[USER_MIN_ADDR, USER_MAX_ADDR]`,
+///    in an allowed user page, and mapped `PRESENT | USER` with `WRITABLE == 0` and `NX == 0`.
+/// 2. `frame.user_rsp` must be canonical, inside `[USER_MIN_ADDR, USER_MAX_ADDR]`, and its active
+///    stack probe (`user_rsp.saturating_sub(8)` when `user_rsp > USER_MIN_ADDR`, else `user_rsp`)
+///    must lie in an allowed user page mapped `PRESENT | USER | WRITABLE | NX`.
+/// 3. Sanitizes `frame.r11` via `sanitize_sysret_rflags` only when both checks pass.
+pub fn validate_sysret_context<A: PhysTableAccess>(
+    access: &A,
+    user_pml4_phys: u64,
+    frame: &mut SyscallFrame,
+) -> Result<(), SysretValidationError> {
+    let rip = frame.rcx;
+    if !is_canonical_x86_64(rip) {
+        return Err(SysretValidationError::NonCanonicalRip);
+    }
+    if rip < USER_MIN_ADDR || rip > USER_MAX_ADDR || !user_page_allowed(align_down_4k(rip)) {
+        return Err(SysretValidationError::RipOutOfUserRange);
+    }
+    match lookup_effective(access, user_pml4_phys, rip) {
+        None => return Err(SysretValidationError::RipUnmapped),
+        Some((_, _, _, false)) => return Err(SysretValidationError::RipNotUserAccessible),
+        Some((_, true, _, true)) => return Err(SysretValidationError::RipWritable),
+        Some((_, false, false, true)) => return Err(SysretValidationError::RipNotExecutable),
+        Some((_, false, true, true)) => {}
+    }
+
+    let rsp = frame.user_rsp;
+    if !is_canonical_x86_64(rsp) {
+        return Err(SysretValidationError::NonCanonicalRsp);
+    }
+    if rsp < USER_MIN_ADDR || rsp > USER_MAX_ADDR {
+        return Err(SysretValidationError::RspOutOfUserRange);
+    }
+    let stack_probe = if rsp > USER_MIN_ADDR {
+        rsp.saturating_sub(8)
+    } else {
+        rsp
+    };
+    if stack_probe < USER_MIN_ADDR
+        || stack_probe > USER_MAX_ADDR
+        || !user_page_allowed(align_down_4k(stack_probe))
+    {
+        return Err(SysretValidationError::RspOutOfUserRange);
+    }
+    match lookup_effective(access, user_pml4_phys, stack_probe) {
+        None => return Err(SysretValidationError::RspUnmapped),
+        Some((_, _, _, false)) => return Err(SysretValidationError::RspNotUserAccessible),
+        Some((_, false, _, true)) => return Err(SysretValidationError::RspNotWritable),
+        Some((_, true, true, true)) => return Err(SysretValidationError::RspExecutable),
+        Some((_, true, false, true)) => {}
+    }
+
+    frame.r11 = sanitize_sysret_rflags(frame.r11);
+    Ok(())
+}
+
 pub fn unmap_user_page<A: PhysTableAccess>(
     access: &mut A,
     alloc: &mut PhysFrameAllocator,
@@ -1710,4 +1791,164 @@ mod tests {
         assert!(mem.frames[(p_b.addr / PAGE_SIZE) as usize].iter().all(|&word| word == 0));
     }
 
+
+    #[test]
+    fn m2e01_validate_sysret_context_enforces_rip_rsp_wx_and_rflags() {
+        let mut mem = MockPhysMem::new(2048);
+        let sections = KernelSectionLayout {
+            boot_phys: PhysRange::new(0x0010_0000, 0x0010_2000),
+            text_phys: PhysRange::new(0x0010_2000, 0x0010_6000),
+            rodata_phys: PhysRange::new(0x0010_6000, 0x0010_8000),
+            data_bss_phys: PhysRange::new(0x0010_8000, 0x0010_C000),
+            full_kernel_phys: PhysRange::new(0x0010_0000, 0x0010_C000),
+        };
+        let mut planner = ReservationPlanner::new();
+        planner.add_available(0x0000_0000, 0x0080_0000).unwrap();
+        planner.reserve(0x0000_0000, 0x0010_0000).unwrap();
+        planner
+            .reserve(sections.full_kernel_phys.start, sections.full_kernel_phys.end)
+            .unwrap();
+        let mut alloc = PhysFrameAllocator::new_all_reserved();
+        alloc.init_from_planner(&planner);
+
+        let (master, _stack) =
+            build_master_kernel_pml4(&mut mem, &mut alloc, &sections, 0x0080_0000, true).unwrap();
+        let user_root = create_user_pml4(&mut mem, &mut alloc, master).unwrap();
+
+        let code_va = USER_MIN_ADDR;
+        let ro_va = USER_MIN_ADDR + PAGE_SIZE;
+        let rw_va = USER_MIN_ADDR + 2 * PAGE_SIZE;
+        let stack_top_page_va = USER_STACK_TOP - PAGE_SIZE;
+
+        let f_code = alloc.allocate_user_frame().unwrap();
+        let f_ro = alloc.allocate_user_frame().unwrap();
+        let f_rw = alloc.allocate_user_frame().unwrap();
+        let f_stk = alloc.allocate_user_frame().unwrap();
+
+        map_user_page(&mut mem, &mut alloc, master, user_root, code_va, f_code.addr, PTE_USER, |_| {}).unwrap();
+        map_user_page(&mut mem, &mut alloc, master, user_root, ro_va, f_ro.addr, PTE_USER | PTE_NX, |_| {}).unwrap();
+        map_user_page(
+            &mut mem, &mut alloc, master, user_root, rw_va, f_rw.addr,
+            PTE_USER | PTE_WRITABLE | PTE_NX, |_| {},
+        ).unwrap();
+        map_user_page(
+            &mut mem, &mut alloc, master, user_root, stack_top_page_va, f_stk.addr,
+            PTE_USER | PTE_WRITABLE | PTE_NX, |_| {},
+        ).unwrap();
+
+        // 1. Valid RX RIP + RW+NX stack top (USER_STACK_TOP -> probes USER_STACK_TOP - 8) passes and sanitizes R11.
+        let mut frame = SyscallFrame::zeroed();
+        frame.rcx = code_va + 0x10;
+        frame.user_rsp = USER_STACK_TOP;
+        frame.r11 = 0xFFFF_FFFF_FFFF_FFFF; // hostile TF/IOPL/NT/AC/RF/VM
+        assert_eq!(validate_sysret_context(&mem, user_root, &mut frame), Ok(()));
+        assert_eq!(frame.r11, 0x0ED7);
+
+        // 2. Valid mid-stack RSP also passes.
+        let mut mid = SyscallFrame::zeroed();
+        mid.rcx = code_va;
+        mid.user_rsp = USER_STACK_TOP - 64;
+        mid.r11 = 0;
+        assert_eq!(validate_sysret_context(&mem, user_root, &mut mid), Ok(()));
+        assert_eq!(mid.r11, 0x0202);
+
+        // 3. Reject non-canonical RIP (classic Intel SYSRET #GP attack vector).
+        let mut bad = frame;
+        bad.rcx = 0x0000_8000_0000_0000;
+        assert_eq!(
+            validate_sysret_context(&mem, user_root, &mut bad),
+            Err(SysretValidationError::NonCanonicalRip)
+        );
+
+        // 4. Reject kernel-space canonical RIP and null-guard RIP.
+        let mut bad = frame;
+        bad.rcx = KERNEL_VIRT_OFFSET + 0x10_2000;
+        assert_eq!(
+            validate_sysret_context(&mem, user_root, &mut bad),
+            Err(SysretValidationError::RipOutOfUserRange)
+        );
+        let mut bad = frame;
+        bad.rcx = 0x1000;
+        assert_eq!(
+            validate_sysret_context(&mem, user_root, &mut bad),
+            Err(SysretValidationError::RipOutOfUserRange)
+        );
+
+        // 5. Reject unmapped, RO+NX, and RW+NX RIP.
+        let mut bad = frame;
+        bad.rcx = USER_MIN_ADDR + 3 * PAGE_SIZE;
+        assert_eq!(
+            validate_sysret_context(&mem, user_root, &mut bad),
+            Err(SysretValidationError::RipUnmapped)
+        );
+        let mut bad = frame;
+        bad.rcx = ro_va;
+        assert_eq!(
+            validate_sysret_context(&mem, user_root, &mut bad),
+            Err(SysretValidationError::RipNotExecutable)
+        );
+        let mut bad = frame;
+        bad.rcx = rw_va;
+        assert_eq!(
+            validate_sysret_context(&mem, user_root, &mut bad),
+            Err(SysretValidationError::RipWritable)
+        );
+
+        // 6. Reject non-canonical RSP, kernel RSP, guard-boundary RSP, unmapped RSP, RO RSP, and RX RSP.
+        let mut bad = frame;
+        bad.user_rsp = 0x0000_8000_0000_0000;
+        assert_eq!(
+            validate_sysret_context(&mem, user_root, &mut bad),
+            Err(SysretValidationError::NonCanonicalRsp)
+        );
+        let mut bad = frame;
+        bad.user_rsp = KERNEL_STACK_BASE + PAGE_SIZE;
+        assert_eq!(
+            validate_sysret_context(&mem, user_root, &mut bad),
+            Err(SysretValidationError::RspOutOfUserRange)
+        );
+        let mut bad = frame;
+        bad.user_rsp = USER_STACK_BOTTOM; // probes USER_STACK_GUARD_BASE + 0xFF8 -> rejected
+        assert_eq!(
+            validate_sysret_context(&mem, user_root, &mut bad),
+            Err(SysretValidationError::RspOutOfUserRange)
+        );
+        let mut bad = frame;
+        bad.user_rsp = stack_top_page_va; // probes page below mapped top page -> unmapped
+        assert_eq!(
+            validate_sysret_context(&mem, user_root, &mut bad),
+            Err(SysretValidationError::RspUnmapped)
+        );
+        let mut bad = frame;
+        bad.user_rsp = ro_va + 64;
+        assert_eq!(
+            validate_sysret_context(&mem, user_root, &mut bad),
+            Err(SysretValidationError::RspNotWritable)
+        );
+        let mut bad = frame;
+        bad.user_rsp = code_va + 64;
+        assert_eq!(
+            validate_sysret_context(&mem, user_root, &mut bad),
+            Err(SysretValidationError::RspNotWritable)
+        );
+
+        // 7. Reject sabotaged RWX page as either RIP or RSP.
+        let e4 = mem.table_entries(user_root)[pml4_index(rw_va)];
+        let e3 = mem.table_entries(e4 & PTE_ADDR_MASK)[pdpt_index(rw_va)];
+        let e2 = mem.table_entries(e3 & PTE_ADDR_MASK)[pd_index(rw_va)];
+        mem.table_entries_mut(e2 & PTE_ADDR_MASK)[pt_index(rw_va)] &= !PTE_NX;
+
+        let mut bad = frame;
+        bad.rcx = rw_va;
+        assert_eq!(
+            validate_sysret_context(&mem, user_root, &mut bad),
+            Err(SysretValidationError::RipWritable)
+        );
+        let mut bad = frame;
+        bad.user_rsp = rw_va + 64;
+        assert_eq!(
+            validate_sysret_context(&mem, user_root, &mut bad),
+            Err(SysretValidationError::RspExecutable)
+        );
+    }
 }

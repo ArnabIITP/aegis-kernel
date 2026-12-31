@@ -241,6 +241,85 @@ pub enum ExceptionDisposition {
     ResumeKernelAfterUserTermination = 1,
 }
 
+
+/// `IA32_STAR` selector encoding (M2_SPEC v0.2.2 Section 5):
+/// - `SYSCALL` (bits 47:32 = 0x0008): CS = 0x08 (`SEL_KERNEL_CODE`), SS = 0x10 (`SEL_KERNEL_DATA`).
+/// - `SYSRETQ` (bits 63:48 = 0x0010): SS = (0x10 + 8) | 3 = 0x1B (`SEL_USER_DATA`),
+///                                    CS = (0x10 + 16) | 3 = 0x23 (`SEL_USER_CODE`).
+pub const SYSCALL_STAR_VALUE: u64 = (0x0010u64 << 48) | ((SEL_KERNEL_CODE as u64) << 32);
+
+/// `IA32_FMASK` mask cleared atomically on `SYSCALL` entry:
+/// `TF (bit 8) | IF (bit 9) | DF (bit 10) | IOPL (bits 13:12) | NT (bit 14) | AC (bit 18)`.
+pub const SYSCALL_FMASK_VALUE: u64 = 0x0004_7700;
+
+/// Bits preserved from user `R11` on `SYSRETQ`: CF(0), PF(2), AF(4), ZF(6), SF(7), DF(10), OF(11).
+pub const SYSRET_RFLAGS_PRESERVE_MASK: u64 = 0x0CD5;
+
+/// Bits forced on `SYSRETQ`: reserved bit 1 (`0x002`) and `IF` bit 9 (`0x200`).
+pub const SYSRET_RFLAGS_FORCE_MASK: u64 = 0x0202;
+
+/// Sanitize saved Ring 3 `RFLAGS` (`frame.r11`) prior to `SYSRETQ` (M2_SPEC v0.2.2 Section 5.1):
+/// preserves arithmetic flags and user `DF`, enforces `IF=1` and reserved bit 1,
+/// and strips `TF`, `IOPL`, `NT`, `RF`, `VM`, `AC`, `VIF`, `VIP`, `ID`, and upper reserved bits.
+pub const fn sanitize_sysret_rflags(raw: u64) -> u64 {
+    (raw & SYSRET_RFLAGS_PRESERVE_MASK) | SYSRET_RFLAGS_FORCE_MASK
+}
+
+/// 16-word (128-byte, 16-byte aligned) `SYSCALL` register frame saved on the dedicated
+/// guard-paged kernel syscall stack (Slot 7) by `kernel/src/syscall.S`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SyscallFrame {
+    pub r15: u64,      // +0
+    pub r14: u64,      // +8
+    pub r13: u64,      // +16
+    pub r12: u64,      // +24
+    pub rbp: u64,      // +32
+    pub rbx: u64,      // +40
+    pub r9: u64,       // +48  (arg 5)
+    pub r8: u64,       // +56  (arg 4)
+    pub r10: u64,      // +64  (arg 3)
+    pub rdx: u64,      // +72  (arg 2)
+    pub rsi: u64,      // +80  (arg 1)
+    pub rdi: u64,      // +88  (arg 0)
+    pub rax: u64,      // +96  (syscall ID on entry / signed return value on exit)
+    pub user_rsp: u64, // +104 (saved untrusted user RSP from PerCpuData.user_rsp_scratch)
+    pub rcx: u64,      // +112 (user RIP saved by CPU on SYSCALL)
+    pub r11: u64,      // +120 (user RFLAGS saved by CPU on SYSCALL)
+}
+
+impl SyscallFrame {
+    pub const fn zeroed() -> Self {
+        Self {
+            r15: 0,
+            r14: 0,
+            r13: 0,
+            r12: 0,
+            rbp: 0,
+            rbx: 0,
+            r9: 0,
+            r8: 0,
+            r10: 0,
+            rdx: 0,
+            rsi: 0,
+            rdi: 0,
+            rax: 0,
+            user_rsp: 0,
+            rcx: 0,
+            r11: 0,
+        }
+    }
+}
+
+/// Explicit return disposition from `rust_syscall_dispatch` (M2-E Section 5.1).
+/// Checked by `kernel/src/syscall.S` BEFORE touching saved registers or executing `swapgs`/`sysretq`.
+#[repr(u64)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyscallDisposition {
+    SysretToUser = 0,
+    ResumeKernelAfterUserExit = 1,
+}
+
 /// Architectural x86_64 exceptions that push a hardware error code.
 pub const fn vector_has_error_code(vector: u8) -> bool {
     matches!(vector, 8 | 10 | 11 | 12 | 13 | 14 | 17 | 21 | 29 | 30)
@@ -311,5 +390,56 @@ mod tests {
         assert!(!vector_has_error_code(3));
         assert_eq!(ExceptionDisposition::IretToInterruptedContext as u64, 0);
         assert_eq!(ExceptionDisposition::ResumeKernelAfterUserTermination as u64, 1);
+    }
+
+    #[test]
+    fn m2e01_verify_syscall_frame_msrs_and_rflags_sanitization() {
+        assert_eq!(size_of::<SyscallFrame>(), 16 * 8);
+        assert_eq!(size_of::<SyscallFrame>() % 16, 0);
+        assert_eq!(offset_of!(SyscallFrame, r15), 0);
+        assert_eq!(offset_of!(SyscallFrame, rbx), 5 * 8);
+        assert_eq!(offset_of!(SyscallFrame, r9), 6 * 8);
+        assert_eq!(offset_of!(SyscallFrame, rdi), 11 * 8);
+        assert_eq!(offset_of!(SyscallFrame, rax), 12 * 8);
+        assert_eq!(offset_of!(SyscallFrame, user_rsp), 13 * 8);
+        assert_eq!(offset_of!(SyscallFrame, rcx), 14 * 8);
+        assert_eq!(offset_of!(SyscallFrame, r11), 15 * 8);
+
+        assert_eq!(SyscallDisposition::SysretToUser as u64, 0);
+        assert_eq!(SyscallDisposition::ResumeKernelAfterUserExit as u64, 1);
+
+        // Verify IA32_STAR yields exact GDT selectors for SYSCALL and 64-bit SYSRETQ.
+        assert_eq!(SYSCALL_STAR_VALUE, 0x0010_0008_0000_0000);
+        let syscall_base = ((SYSCALL_STAR_VALUE >> 32) & 0xFFFF) as u16;
+        let sysret_base = ((SYSCALL_STAR_VALUE >> 48) & 0xFFFF) as u16;
+        assert_eq!(syscall_base, SEL_KERNEL_CODE);
+        assert_eq!(syscall_base + 8, SEL_KERNEL_DATA);
+        assert_eq!((sysret_base + 8) | 3, SEL_USER_DATA);
+        assert_eq!((sysret_base + 16) | 3, SEL_USER_CODE);
+
+        // Verify IA32_FMASK clears TF | IF | DF | IOPL | NT | AC.
+        let expected_fmask =
+            (1u64 << 8) | (1u64 << 9) | (1u64 << 10) | (3u64 << 12) | (1u64 << 14) | (1u64 << 18);
+        assert_eq!(SYSCALL_FMASK_VALUE, expected_fmask);
+        assert_eq!(SYSCALL_FMASK_VALUE, 0x0004_7700);
+
+        // Verify RFLAGS sanitization strips privileged/trap/AC/VM/RF/upper bits and enforces IF=1.
+        let hostile = u64::MAX;
+        let sanitized = sanitize_sysret_rflags(hostile);
+        assert_eq!(sanitized, 0x0ED7);
+        assert_ne!(sanitized & (1 << 1), 0); // reserved bit 1
+        assert_ne!(sanitized & (1 << 9), 0); // IF forced on
+        assert_eq!(sanitized & (1 << 8), 0); // TF stripped
+        assert_eq!(sanitized & (3 << 12), 0); // IOPL stripped
+        assert_eq!(sanitized & (1 << 14), 0); // NT stripped
+        assert_eq!(sanitized & (1 << 16), 0); // RF stripped
+        assert_eq!(sanitized & (1 << 17), 0); // VM stripped
+        assert_eq!(sanitized & (1 << 18), 0); // AC stripped
+
+        // Zero input still gets mandatory IF=1 + reserved bit 1 (0x202).
+        assert_eq!(sanitize_sysret_rflags(0), 0x0202);
+        // Arithmetic flags preserved.
+        let arith = (1 << 0) | (1 << 2) | (1 << 4) | (1 << 6) | (1 << 7) | (1 << 11);
+        assert_eq!(sanitize_sysret_rflags(arith), arith | 0x0202);
     }
 }
