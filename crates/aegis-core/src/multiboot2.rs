@@ -32,6 +32,20 @@ pub enum Mb2Error {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModuleLookupError {
+    /// The token is empty or the boot information contains no modules.
+    Empty,
+    /// No module has an exactly matching command line.
+    NotFound,
+    /// More than one module has an exactly matching command line.
+    Ambiguous,
+    /// The selected module has an empty or inverted physical interval.
+    InvalidRange,
+    /// The selected module overlaps another Multiboot2 module.
+    OverlappingRange,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MemoryMapEntry {
     pub base: u64,
     pub end: u64, // exclusive, verified not to overflow u64
@@ -77,6 +91,45 @@ impl BootInfo {
 
     pub fn modules(&self) -> &[BootModule] {
         &self.modules[..self.module_count]
+    }
+
+    /// Find one module by its complete, NUL-terminated command-line token.
+    /// Prefix matches are never accepted; duplicate names and overlapping module
+    /// physical intervals are rejected before callers construct an HHDM slice.
+    pub fn find_unique_module(
+        &self,
+        token: &[u8],
+    ) -> Result<BootModule, ModuleLookupError> {
+        if token.is_empty() || self.module_count == 0 {
+            return Err(ModuleLookupError::Empty);
+        }
+
+        let mut matched_index = None;
+        for (index, module) in self.modules().iter().enumerate() {
+            if module.cmdline_bytes() == token {
+                if matched_index.is_some() {
+                    return Err(ModuleLookupError::Ambiguous);
+                }
+                matched_index = Some(index);
+            }
+        }
+
+        let index = matched_index.ok_or(ModuleLookupError::NotFound)?;
+        let selected = self.modules[index];
+        if selected.start >= selected.end {
+            return Err(ModuleLookupError::InvalidRange);
+        }
+
+        for (other_index, other) in self.modules().iter().enumerate() {
+            if other_index == index || other.start >= other.end {
+                continue;
+            }
+            if selected.start < other.end && other.start < selected.end {
+                return Err(ModuleLookupError::OverlappingRange);
+            }
+        }
+
+        Ok(selected)
     }
 }
 
@@ -224,15 +277,16 @@ pub fn parse_multiboot2(buf: &[u8]) -> Result<BootInfo, Mb2Error> {
                 cmdline: [0u8; 64],
             };
             let raw_cmd = &buf[offset + 16..tag_end];
-            let mut clen = 0usize;
-            for &b in raw_cmd {
-                if b == 0 || clen >= m.cmdline.len() {
-                    break;
-                }
-                m.cmdline[clen] = b;
-                clen += 1;
-            }
-            m.cmdline_len = clen;
+            // The command line is part of the module identity. Never silently accept
+            // a truncated prefix: the first NUL must be present inside the tag and
+            // at or before the 64-byte storage limit.
+            let nul_pos = raw_cmd
+                .iter()
+                .position(|&byte| byte == 0)
+                .filter(|&position| position <= m.cmdline.len())
+                .ok_or(Mb2Error::InvalidModuleTag)?;
+            m.cmdline[..nul_pos].copy_from_slice(&raw_cmd[..nul_pos]);
+            m.cmdline_len = nul_pos;
             info.modules[info.module_count] = m;
             info.module_count += 1;
         }
@@ -408,11 +462,112 @@ mod tests {
         push_u32(&mut b5, 1);
         push_u32(&mut b5, 0);
         push_u32(&mut b5, TAG_MODULE);
-        push_u32(&mut b5, 16);
+        push_u32(&mut b5, 17);
         push_u32(&mut b5, 0x0050_0000);
         push_u32(&mut b5, 0x0050_2000);
+        b5.push(0); // Explicit empty NUL-terminated command line.
+        pad8(&mut b5);
         push_u32(&mut b5, TAG_END);
         push_u32(&mut b5, 8);
         assert_eq!(parse_multiboot2(&finalize_mb2(b5)), Err(Mb2Error::ModuleOutsideRam));
+    } 
+    #[test]
+    fn m2d03_rejects_unterminated_or_overlong_module_command_lines() {
+        // Exactly 64 bytes followed by an in-tag NUL is representable.
+        let mut body = Vec::new();
+        let token = [b'A'; 64];
+        push_u32(&mut body, TAG_MODULE);
+        push_u32(&mut body, (16 + token.len() + 1) as u32);
+        push_u32(&mut body, 0x0020_0000);
+        push_u32(&mut body, 0x0020_1000);
+        body.extend_from_slice(&token);
+        body.push(0);
+        pad8(&mut body);
+        push_u32(&mut body, TAG_END);
+        push_u32(&mut body, 8);
+        let parsed = parse_multiboot2(&finalize_mb2(body)).unwrap();
+        assert_eq!(parsed.modules()[0].cmdline_bytes(), &token);
+
+        // A tag ending after 64 non-NUL bytes is rejected (padding outside tag_size
+        // is not part of the command line).
+        let mut body = Vec::new();
+        push_u32(&mut body, TAG_MODULE);
+        push_u32(&mut body, 80);
+        push_u32(&mut body, 0x0020_0000);
+        push_u32(&mut body, 0x0020_1000);
+        body.extend_from_slice(&[b'B'; 64]);
+        push_u32(&mut body, TAG_END);
+        push_u32(&mut body, 8);
+        assert_eq!(
+            parse_multiboot2(&finalize_mb2(body)),
+            Err(Mb2Error::InvalidModuleTag)
+        );
+
+        // A NUL at index 65 is over the 64-byte command-line capacity.
+        let mut body = Vec::new();
+        push_u32(&mut body, TAG_MODULE);
+        push_u32(&mut body, 82);
+        push_u32(&mut body, 0x0020_0000);
+        push_u32(&mut body, 0x0020_1000);
+        body.extend_from_slice(&[b'C'; 65]);
+        body.push(0);
+        pad8(&mut body);
+        push_u32(&mut body, TAG_END);
+        push_u32(&mut body, 8);
+        assert_eq!(
+            parse_multiboot2(&finalize_mb2(body)),
+            Err(Mb2Error::InvalidModuleTag)
+        );
     }
+
+    #[test]
+    fn m2d03_module_lookup_requires_exactly_one_non_overlapping_match() {
+        fn parse_modules(specs: &[(&[u8], u32, u32)]) -> BootInfo {
+            let mut body = Vec::new();
+            for (name, start, end) in specs {
+                push_u32(&mut body, TAG_MODULE);
+                push_u32(&mut body, (16 + name.len() + 1) as u32);
+                push_u32(&mut body, *start);
+                push_u32(&mut body, *end);
+                body.extend_from_slice(name);
+                body.push(0);
+                pad8(&mut body);
+            }
+            push_u32(&mut body, TAG_END);
+            push_u32(&mut body, 8);
+            parse_multiboot2(&finalize_mb2(body)).unwrap()
+        }
+
+        let empty = parse_modules(&[]);
+        assert_eq!(empty.find_unique_module(b"user"), Err(ModuleLookupError::Empty));
+        let one = parse_modules(&[(b"aegis-user-m2d", 0x0020_0000, 0x0020_4000)]);
+        assert_eq!(one.find_unique_module(b""), Err(ModuleLookupError::Empty));
+        assert_eq!(one.find_unique_module(b"aegis-user"), Err(ModuleLookupError::NotFound));
+        assert_eq!(one.find_unique_module(b"aegis-user-m2d").unwrap().start, 0x0020_0000);
+
+        let duplicate = parse_modules(&[
+            (b"aegis-user-m2d", 0x0020_0000, 0x0020_1000),
+            (b"aegis-user-m2d", 0x0020_1000, 0x0020_2000),
+        ]);
+        assert_eq!(
+            duplicate.find_unique_module(b"aegis-user-m2d"),
+            Err(ModuleLookupError::Ambiguous)
+        );
+
+        let overlap = parse_modules(&[
+            (b"aegis-user-m2d", 0x0020_0000, 0x0020_3000),
+            (b"other-module", 0x0020_2000, 0x0020_4000),
+        ]);
+        assert_eq!(
+            overlap.find_unique_module(b"aegis-user-m2d"),
+            Err(ModuleLookupError::OverlappingRange)
+        );
+
+        let zero = parse_modules(&[(b"aegis-user-m2d", 0x0020_0000, 0x0020_0000)]);
+        assert_eq!(
+            zero.find_unique_module(b"aegis-user-m2d"),
+            Err(ModuleLookupError::InvalidRange)
+        );
+    }
+
 }
