@@ -23,15 +23,15 @@ SECTIONS {
     } :text
 
     .rodata ALIGN(0x1000) : {
-        *(.rodata .rodata.*)
+        KEEP(*(.rodata .rodata.*))
     } :rodata
 
     .data ALIGN(0x1000) : {
-        *(.data .data.*)
+        KEEP(*(.data .data.*))
     } :data
 
     .bss ALIGN(16) (NOLOAD) : {
-        *(.bss .bss.*)
+        KEEP(*(.bss .bss.*))
         *(COMMON)
     } :data
 
