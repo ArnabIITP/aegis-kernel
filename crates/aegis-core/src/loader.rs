@@ -11,7 +11,7 @@ use crate::elf64::{validate_elf64, ElfError, ElfLoadPlan, LoadSegmentPlan};
 use crate::memory::{MemoryError, PhysFrameAllocator};
 use crate::paging::{
     audit_user_pml4, create_user_pml4, destroy_user_address_space, map_user_page,
-    AliasAuditScratch, AliasAuditSummary, KernelSectionLayout, PagingError, PhysTableAccess,
+    AliasAuditScratch, KernelSectionLayout, PagingError, PhysTableAccess,
     UserAddressSpaceAuditError, PTE_NX, PTE_USER, PTE_WRITABLE,
 };
 
@@ -379,7 +379,7 @@ mod tests {
         let phdrs = [
             (PT_LOAD, PF_R | PF_X, 0x1000u64, 0x0040_0000u64, 0x20u64, 0x20u64, 0x1000u64),
             (PT_LOAD, PF_R, 0x2000u64, 0x0040_1000u64, 0x01u64, 0x01u64, 0x1000u64),
-            (PT_LOAD, PF_R | PF_W, 0x3000u64, 0x0040_2000u64, 0x11u64, 0x30u64, 0x1000u64),
+            (PT_LOAD, PF_R | PF_W, 0x3000u64, 0x0040_2000u64, 0x01u64, 0x30u64, 0x1000u64),
         ];
         for (i, (kind, flags, offset, vaddr, filesz, memsz, align)) in phdrs.into_iter().enumerate() {
             let off = ELF64_EHDR_SIZE + i * ELF64_PHDR_SIZE;
@@ -391,10 +391,9 @@ mod tests {
             bytes[off+40..off+48].copy_from_slice(&memsz.to_le_bytes());
             bytes[off+48..off+56].copy_from_slice(&align.to_le_bytes());
         }
-        bytes[0x1000..0x1020].copy_from_slice(b"M2D03-RX-ELF-PROBE-32-BYTE!");
+        bytes[0x1000..0x1020].copy_from_slice(&[0xA5; 0x20]);
         bytes[0x2000] = 0x52;
         bytes[0x3000] = 0x57;
-        bytes[0x3010..0x3011].copy_from_slice(&[0xA5]); // initialized prefix; later BSS must be zero
         bytes
     }
 
@@ -458,6 +457,7 @@ mod tests {
         let rw = lookup_effective(&memory, image.root_phys, USER_MIN_ADDR + 2 * PAGE_SIZE).unwrap();
         assert!(rw.1 && !rw.2 && rw.3);
         assert_eq!(memory.bytes(rw.0)[0], 0x57);
+        assert_eq!(memory.bytes(rw.0)[0x01..0x10], [0u8; 15]);
         assert_eq!(memory.bytes(rw.0)[0x10..0x20], [0u8; 16]);
         assert_eq!(memory.bytes(rw.0)[0x20..0x30], [0u8; 16]);
 
